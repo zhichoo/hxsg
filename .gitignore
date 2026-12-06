@@ -18,6 +18,17 @@ build/
 *.sqlite
 *.zip
 
+# Local working files (not part of source)
+data/
+asset-samples/
+deploy/
+docs/
+.screenshots/
+.trae-html-share-packages/
+.tmp-*.cjs
+.tmp-*.mts
+.tmp-*.mjs
+
 # Raw client packages & intermediate asset sheets (large binaries kept locally)
 raw/
 apps/web/mapp/raw-sheets/

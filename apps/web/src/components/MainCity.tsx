@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  ENEMY_GROUPS,
   MAPS,
   ROLE_CLASS_META,
   type CharacterView,
@@ -22,7 +23,7 @@ interface MainCityProps {
   onClearWhisper?: () => void;
   onSendChat: (channel: ChatChannel, content: string, recipientName?: string) => void;
   onMoveMap: (mapId: string) => void;
-  onStartBattle: (enemyGroupId: string) => void;
+  onStartBattle: (enemyGroupId: string, randomize?: boolean) => void;
   onRestInn: () => void;
   onOpenPanel: (panel: SubPanelType) => void;
   onInspectPlayer?: (characterId: number) => void;
@@ -49,6 +50,8 @@ export function MainCity({
   const [dialogue, setDialogue] = useState<{ npc: string; text: string } | null>(null);
 
   const currentMap = MAPS[character.mapId] ?? MAPS.xinshoucun;
+  // 客栈模块暂不开放：功能入口与地图客栈设施一并隐藏
+  const visibleFacilities = currentMap.facilities.filter((fac) => fac.kind !== 'inn');
   const classMeta = ROLE_CLASS_META[character.roleClass];
   const hpPct = Math.max(0, Math.min(100, (character.hp / character.maxHp) * 100));
   const mpPct = Math.max(0, Math.min(100, (character.mp / character.maxMp) * 100));
@@ -150,10 +153,12 @@ export function MainCity({
     { label: '排行', onClick: () => onOpenPanel('rank') },
     { label: '招贤', onClick: () => onOpenPanel('tavern') },
     { label: '好友', onClick: () => onOpenPanel('friends') },
+    { label: '帮派', onClick: () => onOpenPanel('guild') },
     { label: '飞鸽', onClick: () => onOpenPanel('mail') },
     { label: '钱庄', onClick: () => onOpenPanel('bank') },
     { label: '集市', onClick: () => onOpenPanel('market') },
-    { label: '客栈', onClick: () => onRestInn() },
+    { label: '商城', onClick: () => onOpenPanel('shop') },
+    { label: '图鉴', onClick: () => onOpenPanel('codex') },
     { label: '登出', onClick: onLogout },
   ];
 
@@ -365,8 +370,17 @@ export function MainCity({
                       onClick={() => handleNpcClick(npc)}
                       className="w-full flex items-center justify-between px-2 py-1.5 bg-[#2a0a07]/80 border-b border-[#a67c32]/40 hover:bg-[#5e1b13] transition text-left"
                     >
-                      <span className="text-[14px] font-bold text-white hx-stroke truncate pr-1">
-                        {npc.name}
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        {npc.avatar && (
+                          <AssetImg
+                            path={`${npc.avatar}.png`}
+                            alt=""
+                            className="w-6 h-6 shrink-0 pixelated"
+                          />
+                        )}
+                        <span className="text-[14px] font-bold text-white hx-stroke truncate">
+                          {npc.name}
+                        </span>
                       </span>
                       <span
                         className={`px-2 py-0.5 text-[11px] font-bold border shrink-0 ${badge.cls}`}
@@ -376,7 +390,29 @@ export function MainCity({
                     </button>
                   );
                 })}
-                {currentMap.npcs.length === 0 && (
+                {(currentMap.encounters ?? []).map((encounter) => {
+                  const group = ENEMY_GROUPS[encounter.groupId];
+                  if (!group) return null;
+                  return (
+                    <button
+                      key={`${encounter.groupId}_${encounter.level}`}
+                      type="button"
+                      onClick={() => onStartBattle(encounter.groupId, true)}
+                      className="w-full flex items-center justify-between px-2 py-1.5 bg-[#3a1d07]/85 border-b border-[#a67c32]/40 hover:bg-[#63330d] transition text-left"
+                    >
+                      <span className="text-[14px] font-bold text-white hx-stroke truncate pr-1">
+                        {group.name}
+                        <span className="ml-1 text-[11px] font-normal text-[#ffd98a]">
+                          Lv.{encounter.level}
+                        </span>
+                      </span>
+                      <span className="px-2 py-0.5 text-[11px] font-bold border bg-[#8a2c16] text-[#ffe2a8] border-[#ffca63] shrink-0">
+                        挑战
+                      </span>
+                    </button>
+                  );
+                })}
+                {currentMap.npcs.length === 0 && (currentMap.encounters ?? []).length === 0 && (
                   <div className="text-xs text-[#e0c4a0] py-4 text-center">此处空无一人</div>
                 )}
               </>
@@ -384,13 +420,12 @@ export function MainCity({
 
             {tab === 'facility' && (
               <>
-                {currentMap.facilities.map((fac) => (
+                {visibleFacilities.map((fac) => (
                   <button
                     key={fac.id}
                     type="button"
                     onClick={() => {
-                      if (fac.kind === 'inn') onRestInn();
-                      else if (fac.kind === 'pharmacy') onOpenPanel('shop');
+                      if (fac.kind === 'pharmacy') onOpenPanel('shop');
                       else if (fac.kind === 'blacksmith') onOpenPanel('blacksmith');
                       else if (fac.kind === 'tavern') onOpenPanel('tavern');
                       else if (fac.kind === 'tower') onOpenPanel('tower');
@@ -414,7 +449,7 @@ export function MainCity({
                     </div>
                   </button>
                 ))}
-                {currentMap.facilities.length === 0 && (
+                {visibleFacilities.length === 0 && (
                   <div className="text-xs text-[#e0c4a0] py-5 text-center">
                     野外荒郊暂无城池设施，可点「移动」回城休整。
                   </div>

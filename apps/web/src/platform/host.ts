@@ -561,8 +561,55 @@ function guessImageMime(path: string): string {
   return 'image/png';
 }
 
+/** GM 后台上传的自定义素材 URL 覆盖表，key 为去掉目录的文件名（如 n1_h.png）。 */
+let customAssetUrls: {
+  enemies: Record<string, string>;
+  npcs: Record<string, string>;
+  items: Record<string, string>;
+  maps: Record<string, string>;
+  mapbgs: Record<string, string>;
+} = {
+  enemies: {},
+  npcs: {},
+  items: {},
+  maps: {},
+  mapbgs: {},
+};
+
+export function setCustomAssetUrls(map: {
+  enemies?: Record<string, string>;
+  npcs?: Record<string, string>;
+  items?: Record<string, string>;
+  maps?: Record<string, string>;
+  mapbgs?: Record<string, string>;
+}): void {
+  customAssetUrls = {
+    enemies: { ...(map.enemies ?? {}) },
+    npcs: { ...(map.npcs ?? {}) },
+    items: { ...(map.items ?? {}) },
+    maps: { ...(map.maps ?? {}) },
+    mapbgs: { ...(map.mapbgs ?? {}) },
+  };
+  assetUrlCache.clear();
+  assetImageCache.clear();
+}
+
+function customAssetUrl(clean: string): string | null {
+  const name = clean.slice(clean.lastIndexOf('/') + 1);
+  return (
+    customAssetUrls.enemies[name] ??
+    customAssetUrls.npcs[name] ??
+    customAssetUrls.items[name] ??
+    customAssetUrls.maps[name] ??
+    customAssetUrls.mapbgs[name] ??
+    null
+  );
+}
+
 export function getAssetUrlSync(relPath: string): string | null {
   const clean = normalizeAssetPath(relPath);
+  const custom = customAssetUrl(clean);
+  if (custom) return custom;
   if (!isMappRuntime()) {
     return `/assets/hxsg/${clean}`;
   }
@@ -571,6 +618,8 @@ export function getAssetUrlSync(relPath: string): string | null {
 
 export function resolveAssetUrl(relPath: string): Promise<string> {
   const clean = normalizeAssetPath(relPath);
+  const custom = customAssetUrl(clean);
+  if (custom) return Promise.resolve(custom);
   if (!isMappRuntime()) {
     return Promise.resolve(`/assets/hxsg/${clean}`);
   }

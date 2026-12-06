@@ -9,13 +9,17 @@ import {
 import { verifyToken, type AuthPayload } from './auth.js';
 import {
   getActiveBattle,
+  isRestrictedBattleGroup,
   performBattleAction,
   startBattle,
   type PlayerBattleCommand,
 } from './battleEngine.js';
 import { db } from './db.js';
 import { getCharacterByAccountAndRealm } from './gameService.js';
+import { getGuildIdForCharacter, getGuildMemberIds } from './guild.js';
 import { resolvePlatformAccount, verifyMappWsUpgrade } from './mappAuth.js';
+import { getMaintenanceMessage, isMaintenanceEnabled } from './admin/config.js';
+import { isAccountBanned } from './admin/session.js';
 
 interface ConnectedPlayer {
   ws: WebSocket;
@@ -50,6 +54,16 @@ function broadcastToRealm(realmId: string, payload: unknown) {
   const encoded = JSON.stringify(payload);
   for (const p of onlineBySocket.values()) {
     if (p.realmId === realmId && p.ws.readyState === WebSocket.OPEN) {
+      p.ws.send(encoded);
+    }
+  }
+}
+
+function broadcastToGuild(realmId: string, guildId: number, payload: unknown) {
+  const encoded = JSON.stringify(payload);
+  const memberIds = new Set(getGuildMemberIds(guildId));
+  for (const p of onlineBySocket.values()) {
+    if (p.realmId === realmId && memberIds.has(p.characterId) && p.ws.readyState === WebSocket.OPEN) {
       p.ws.send(encoded);
     }
   }
@@ -101,6 +115,29 @@ export function getMapOnlinePlayers(realmId: string, mapId: string): OnlinePlaye
     }
   }
   return Array.from(seen.values());
+}
+
+function kickSockets(predicate: (player: ConnectedPlayer) => boolean, reason: string): number {
+  let count = 0;
+  for (const [ws, player] of onlineBySocket) {
+    if (!predicate(player)) continue;
+    sendJson(ws, { type: 'system:kicked', data: { reason } });
+    try {
+      ws.close(4001, 'kicked');
+    } catch {
+      ws.terminate();
+    }
+    count += 1;
+  }
+  return count;
+}
+
+export function kickAccountSessions(accountId: number, reason: string): number {
+  return kickSockets((player) => player.accountId === accountId, reason);
+}
+
+export function kickCharacterSessions(characterId: number, reason: string): number {
+  return kickSockets((player) => player.characterId === characterId, reason);
 }
 
 export function broadcastSystemMessage(
@@ -212,6 +249,17 @@ export function attachSocketServer(httpServer: HttpServer) {
       }
 
       const { auth, realmId } = result;
+      const account = db
+        .prepare('SELECT status, banned_until FROM accounts WHERE id = ?')
+        .get(auth.accountId) as { status: string; banned_until: number | null } | undefined;
+      if (account && isAccountBanned(account)) {
+        rejectUpgrade(socket, 403, 'Account Banned');
+        return;
+      }
+      if (isMaintenanceEnabled() && !auth.isGm) {
+        rejectUpgrade(socket, 503, getMaintenanceMessage());
+        return;
+      }
       const ch = getCharacterByAccountAndRealm(auth.accountId, realmId);
       if (!ch) {
         rejectUpgrade(socket, 403, 'Forbidden');
@@ -245,15 +293,20 @@ export function attachSocketServer(httpServer: HttpServer) {
           player.alive = true;
         });
 
-        // Send recent chat history (public channels + this character's private whispers)
+        // Send recent chat history (public channels + private whispers + this guild's channel)
+        const guildId = getGuildIdForCharacter(ch.id);
         const historyRows = db
           .prepare(
             `SELECT id, channel, sender_id, sender_name, recipient_id, recipient_name, is_system, content, created_at
              FROM chat_messages
-             WHERE realm_id = ? AND (channel != 'si' OR sender_id = ? OR recipient_id = ?)
+             WHERE realm_id = ? AND (
+               channel NOT IN ('si', 'pai')
+               OR (channel = 'si' AND (sender_id = ? OR recipient_id = ?))
+               OR (channel = 'pai' AND guild_id = ?)
+             )
              ORDER BY created_at DESC LIMIT 50`,
           )
-          .all(realmId, ch.id, ch.id) as unknown as Array<{
+          .all(realmId, ch.id, ch.id, guildId ?? -1) as unknown as Array<{
           id: number;
           channel: ChatChannel;
           sender_id: number;
@@ -294,6 +347,7 @@ export function attachSocketServer(httpServer: HttpServer) {
             content?: string;
             recipientName?: string;
             enemyGroupId?: string;
+            randomize?: boolean;
             action?: PlayerBattleCommand['action'];
             targetUid?: string;
             skillId?: string;
@@ -318,7 +372,14 @@ export function attachSocketServer(httpServer: HttpServer) {
                 sendJson(ws, { type: 'rpc:result', reqId: payload.reqId, ok: true, data: { battle: existing } });
                 return;
               }
-              const battle = startBattle(player.characterId, payload.enemyGroupId || 'xuchang_dipi');
+              const enemyGroupId =
+                typeof payload.enemyGroupId === 'string' ? payload.enemyGroupId : 'xuchang_dipi';
+              if (isRestrictedBattleGroup(enemyGroupId)) {
+                throw new Error('该战斗需从对应活动入口发起');
+              }
+              const battle = startBattle(player.characterId, enemyGroupId, {
+                randomize: payload.randomize === true,
+              });
               sendJson(ws, { type: 'rpc:result', reqId: payload.reqId, ok: true, data: { battle } });
             } catch (err) {
               sendJson(ws, {
@@ -413,6 +474,43 @@ export function attachSocketServer(httpServer: HttpServer) {
               if (rec.id !== ch.id) {
                 sendToCharacter(realmId, rec.id, { type: 'chat:message', data: msg });
               }
+              return;
+            }
+
+            if (channel === 'pai') {
+              const memberGuildId = getGuildIdForCharacter(ch.id);
+              if (!memberGuildId) {
+                sendJson(ws, {
+                  type: 'chat:message',
+                  data: {
+                    id: `err_${now}`,
+                    channel: 'pai',
+                    senderId: 0,
+                    senderName: '系统提示',
+                    isSystem: true,
+                    content: '你还没有加入帮派，无法发送帮派频道消息。',
+                    time: formatHHMM(now),
+                    timestamp: now,
+                  } satisfies ChatMessage,
+                });
+                return;
+              }
+              const info = db
+                .prepare(
+                  `INSERT INTO chat_messages (realm_id, channel, sender_id, sender_name, is_system, content, created_at, guild_id)
+                   VALUES (?, 'pai', ?, ?, 0, ?, ?, ?)`,
+                )
+                .run(realmId, ch.id, ch.name, content, now, memberGuildId);
+              const msg: ChatMessage = {
+                id: String(info.lastInsertRowid),
+                channel: 'pai',
+                senderId: ch.id,
+                senderName: ch.name,
+                content,
+                time: formatHHMM(now),
+                timestamp: now,
+              };
+              broadcastToGuild(realmId, memberGuildId, { type: 'chat:message', data: msg });
               return;
             }
 

@@ -16,12 +16,44 @@ import {
 import { loginAccount, registerAccount, verifyToken, type AuthPayload } from './auth.js';
 import {
   getActiveBattle,
+  isRestrictedBattleGroup,
   performBattleAction,
   startArenaBattle,
   startBattle,
   type PlayerBattleCommand,
 } from './battleEngine.js';
-import { dbPath } from './db.js';
+import { db, dbPath } from './db.js';
+import {
+  applyGuild,
+  approveGuildApplication,
+  assertGuildWarChallenge,
+  cancelGuildApplication,
+  claimGuildTask,
+  createGuild,
+  depositGuildItem,
+  disbandGuild,
+  donateToGuild,
+  getGuildView,
+  getGuildWarState,
+  kickGuildMember,
+  leaveGuild,
+  listGuilds,
+  redeemGuildItem,
+  rejectGuildApplication,
+  setGuildNotice,
+  setGuildRank,
+  transferGuildLeader,
+  withdrawGuildItem,
+} from './guild.js';
+import { registerAdminRoutes } from './admin/routes.js';
+import { assetsRoot, publicAssetManifest } from './admin/assets.js';
+import { listOverridesForClient } from './admin/content.js';
+import {
+  getMaintenanceMessage,
+  isActivityEnabled,
+  isMaintenanceEnabled,
+} from './admin/config.js';
+import { isAccountBanned } from './admin/session.js';
 import {
   abandonPaohuan,
   acceptMainQuest,
@@ -117,7 +149,7 @@ await app.register(cors, {
   origin: process.env.HXSG_CORS_STRICT === '1' && explicitCorsOrigins.length > 0
     ? explicitCorsOrigins
     : true,
-  methods: ['GET', 'POST', 'OPTIONS'],
+  methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Authorization', 'Content-Type'],
   maxAge: 86400,
   credentials: false,
@@ -127,6 +159,18 @@ function unauthorizedError(message = '未登录或登录已过期'): Error & { s
   const err = new Error(message) as Error & { statusCode: number };
   err.statusCode = 401;
   return err;
+}
+
+function assertAccountAccess(auth: AuthPayload): void {
+  const account = db
+    .prepare('SELECT status, banned_until FROM accounts WHERE id = ?')
+    .get(auth.accountId) as { status: string; banned_until: number | null } | undefined;
+  if (account && isAccountBanned(account)) {
+    throw Object.assign(new Error('账号已被封禁，请联系管理员'), { statusCode: 403 });
+  }
+  if (isMaintenanceEnabled() && !auth.isGm) {
+    throw Object.assign(new Error(getMaintenanceMessage()), { statusCode: 503 });
+  }
 }
 
 async function requireAuth(req: FastifyRequest): Promise<AuthPayload> {
@@ -140,8 +184,11 @@ async function requireAuth(req: FastifyRequest): Promise<AuthPayload> {
   if (isJwtFormat(token)) {
     try {
       const identity = await verifyMappHttpRequest(req.raw);
-      return resolvePlatformAccount(identity);
-    } catch {
+      const auth = resolvePlatformAccount(identity);
+      assertAccountAccess(auth);
+      return auth;
+    } catch (err) {
+      if ((err as { statusCode?: number }).statusCode) throw err;
       throw unauthorizedError('平台身份验证失败，请刷新页面重试');
     }
   }
@@ -151,7 +198,14 @@ async function requireAuth(req: FastifyRequest): Promise<AuthPayload> {
   if (!auth) {
     throw unauthorizedError();
   }
+  assertAccountAccess(auth);
   return auth;
+}
+
+function assertActivityOpen(key: string): void {
+  if (!isActivityEnabled(key)) {
+    throw Object.assign(new Error('该活动当前未开放'), { statusCode: 400 });
+  }
 }
 
 /**
@@ -188,6 +242,27 @@ app.get('/api/realms', async (req) => {
   }));
 });
 
+// GM 内容热更新覆盖层：客户端启动时拉取，保证新增/修改的道具、地图、野怪、NPC 在游戏内可见。
+app.get('/api/content/overrides', async () => listOverridesForClient());
+
+// GM 后台上传的野怪/NPC 形象素材覆盖表：客户端启动时拉取，把内置资源名映射到自定义图片 URL。
+app.get('/api/content/assets', async (req) => {
+  const manifest = publicAssetManifest();
+  const forwarded = req.headers['x-forwarded-proto'];
+  const proto =
+    (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0]?.trim() || req.protocol;
+  const host = req.headers.host;
+  if (!host) return manifest;
+  const base = `${proto}://${host}`;
+  const absolutize = (map: Record<string, string>): Record<string, string> =>
+    Object.fromEntries(Object.entries(map).map(([key, url]) => [key, `${base}${url}`]));
+  return {
+    enemies: absolutize(manifest.enemies),
+    npcs: absolutize(manifest.npcs),
+    items: absolutize(manifest.items),
+  };
+});
+
 app.post('/api/auth/register', async (req) => {
   if (DISABLE_PUBLIC_REGISTER) {
     const err = new Error('当前仅开放 LINUX.DO 社区登录，暂不开放匿名注册') as Error & {
@@ -195,6 +270,9 @@ app.post('/api/auth/register', async (req) => {
     };
     err.statusCode = 403;
     throw err;
+  }
+  if (isMaintenanceEnabled()) {
+    throw Object.assign(new Error(getMaintenanceMessage()), { statusCode: 503 });
   }
   const body = req.body as { username?: string; password?: string };
   return registerAccount(body.username ?? '', body.password ?? '');
@@ -526,14 +604,20 @@ app.get('/api/rankings', async (req) => {
 
 app.post('/api/battle/start', async (req) => {
   const auth = await requireAuth(req);
-  const body = req.body as { realmId?: string; enemyGroupId?: string };
+  const body = req.body as { realmId?: string; enemyGroupId?: string; randomize?: boolean };
   const current = getCharacterByAccountAndRealm(auth.accountId, body.realmId || 'dingjunshan');
   if (!current) throw new Error('尚未创建角色');
   const existing = getActiveBattle(current.id);
   if (existing && existing.status === 'ongoing') {
     return { battle: existing };
   }
-  const battle = startBattle(current.id, body.enemyGroupId || 'xuchang_dipi');
+  const enemyGroupId = typeof body.enemyGroupId === 'string' ? body.enemyGroupId : 'xuchang_dipi';
+  if (isRestrictedBattleGroup(enemyGroupId)) {
+    throw new Error('该战斗需从对应活动入口发起');
+  }
+  const battle = startBattle(current.id, enemyGroupId, {
+    randomize: body.randomize === true,
+  });
   return { battle };
 });
 
@@ -568,6 +652,7 @@ app.post('/api/quests/main/claim', async (req) => {
 
 app.post('/api/quests/paohuan/accept', async (req) => {
   const auth = await requireAuth(req);
+  assertActivityOpen('paohuan');
   const body = req.body as { realmId?: string };
   const current = getCharacterByAccountAndRealm(auth.accountId, body.realmId || 'dingjunshan');
   if (!current) throw new Error('尚未创建角色');
@@ -630,6 +715,7 @@ app.get('/api/casino/state', async (req) => {
 
 app.post('/api/casino/dice', async (req) => {
   const auth = await requireAuth(req);
+  assertActivityOpen('casino');
   const body = req.body as {
     realmId?: string;
     betType?: 'big' | 'small' | 'odd' | 'even' | 'baozi';
@@ -652,6 +738,7 @@ app.post('/api/casino/dice', async (req) => {
 
 app.post('/api/casino/chibi', async (req) => {
   const auth = await requireAuth(req);
+  assertActivityOpen('casino');
   const body = req.body as {
     realmId?: string;
     pick?: 'wei' | 'wu' | 'shu';
@@ -740,6 +827,7 @@ app.post('/api/market/cancel', async (req) => {
 
 app.post('/api/arena/challenge', async (req) => {
   const auth = await requireAuth(req);
+  assertActivityOpen('arena');
   const body = req.body as { realmId?: string; targetCharacterId?: number };
   const current = getCharacterByAccountAndRealm(auth.accountId, body.realmId || 'dingjunshan');
   if (!current) throw new Error('尚未创建角色');
@@ -807,6 +895,7 @@ app.post('/api/mail/delete', async (req) => {
 // Stage 2: Daily Low-Burden Loops (Keju 5Q / Escort 1x / World Boss 1x)
 app.post('/api/daily/keju/answer', async (req) => {
   const auth = await requireAuth(req);
+  assertActivityOpen('keju');
   const body = req.body as { realmId?: string; optionIndex?: number };
   const realmId = body.realmId || 'dingjunshan';
   const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
@@ -820,6 +909,7 @@ app.post('/api/daily/keju/answer', async (req) => {
 
 app.post('/api/daily/escort/start', async (req) => {
   const auth = await requireAuth(req);
+  assertActivityOpen('escort');
   const body = req.body as { realmId?: string };
   const current = getCharacterByAccountAndRealm(auth.accountId, body.realmId || 'dingjunshan');
   if (!current) throw new Error('尚未创建角色');
@@ -852,6 +942,7 @@ app.post('/api/daily/escort/claim', async (req) => {
 
 app.post('/api/daily/world-boss/challenge', async (req) => {
   const auth = await requireAuth(req);
+  assertActivityOpen('world_boss');
   const body = req.body as { realmId?: string };
   const current = getCharacterByAccountAndRealm(auth.accountId, body.realmId || 'dingjunshan');
   if (!current) throw new Error('尚未创建角色');
@@ -864,20 +955,275 @@ app.post('/api/daily/world-boss/challenge', async (req) => {
   return { battle };
 });
 
-// Serve built web frontend in production
+function guildSnapshot(characterId: number, realmId: string) {
+  return getGuildView(characterId, getOnlineCharacterIdsByRealm(realmId));
+}
+
+app.get('/api/guild/my', async (req) => {
+  const auth = await requireAuth(req);
+  const q = req.query as { realmId?: string };
+  const realmId = q.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  return { guild: guildSnapshot(current.id, realmId) };
+});
+
+app.get('/api/guild/list', async (req) => {
+  const auth = await requireAuth(req);
+  const q = req.query as { realmId?: string };
+  const realmId = q.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  return { guilds: listGuilds(current.id) };
+});
+
+app.post('/api/guild/create', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; name?: string };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = createGuild(current.id, body.name || '');
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.post('/api/guild/apply', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; guildId?: number; message?: string };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = applyGuild(current.id, Number(body.guildId), body.message || '');
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.post('/api/guild/cancel', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; guildId?: number };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = cancelGuildApplication(current.id, Number(body.guildId));
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.post('/api/guild/approve', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; characterId?: number };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = approveGuildApplication(current.id, Number(body.characterId));
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.post('/api/guild/reject', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; characterId?: number };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = rejectGuildApplication(current.id, Number(body.characterId));
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.post('/api/guild/kick', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; characterId?: number };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = kickGuildMember(current.id, Number(body.characterId));
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.post('/api/guild/set-rank', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; characterId?: number; rank?: string };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = setGuildRank(current.id, Number(body.characterId), body.rank || '');
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.post('/api/guild/transfer', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; characterId?: number };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = transferGuildLeader(current.id, Number(body.characterId));
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.post('/api/guild/donate', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; amount?: number };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = donateToGuild(current.id, Number(body.amount));
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.post('/api/guild/notice', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; notice?: string };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = setGuildNotice(current.id, body.notice || '');
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.post('/api/guild/leave', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = leaveGuild(current.id);
+  return {
+    ...res,
+    character: getCharacterByAccountAndRealm(auth.accountId, realmId),
+    guild: guildSnapshot(current.id, realmId),
+  };
+});
+
+app.post('/api/guild/disband', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = disbandGuild(current.id);
+  return {
+    ...res,
+    character: getCharacterByAccountAndRealm(auth.accountId, realmId),
+    guild: guildSnapshot(current.id, realmId),
+  };
+});
+
+app.post('/api/guild/warehouse/deposit', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; itemId?: string; quantity?: number };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = depositGuildItem(current.id, String(body.itemId || ''), Number(body.quantity));
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.post('/api/guild/warehouse/withdraw', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; itemId?: string; quantity?: number };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = withdrawGuildItem(current.id, String(body.itemId || ''), Number(body.quantity));
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.post('/api/guild/warehouse/redeem', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; itemId?: string; quantity?: number };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = redeemGuildItem(current.id, String(body.itemId || ''), Number(body.quantity));
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.post('/api/guild/tasks/claim', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; taskId?: string };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const res = claimGuildTask(current.id, String(body.taskId || ''));
+  return { ...res, guild: guildSnapshot(current.id, realmId) };
+});
+
+app.get('/api/guild/war', async (req) => {
+  const auth = await requireAuth(req);
+  const q = req.query as { realmId?: string };
+  const realmId = q.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  return { state: getGuildWarState(current.id) };
+});
+
+app.post('/api/guild/war/challenge', async (req) => {
+  const auth = await requireAuth(req);
+  const body = req.body as { realmId?: string; strongholdId?: string };
+  const realmId = body.realmId || 'dingjunshan';
+  const current = getCharacterByAccountAndRealm(auth.accountId, realmId);
+  if (!current) throw new Error('尚未创建角色');
+  const stronghold = assertGuildWarChallenge(current.id, String(body.strongholdId || ''));
+  const battle = startBattle(current.id, `guild_war:${stronghold.id}`);
+  return { battle };
+});
+
+registerAdminRoutes(app);
+
+// Serve built web frontend and GM admin console in production
 const webDistDir = path.resolve(__dirname, '../../web/dist');
-if (fs.existsSync(webDistDir)) {
+const adminDistDir = path.resolve(__dirname, '../../admin/dist');
+const hasWebDist = fs.existsSync(webDistDir);
+const hasAdminDist = fs.existsSync(adminDistDir);
+
+if (hasWebDist) {
   await app.register(fastifyStatic, {
     root: webDistDir,
     prefix: '/',
     maxAge: '7d',
     immutable: false,
   });
+}
+
+if (hasAdminDist) {
+  await app.register(fastifyStatic, {
+    root: adminDistDir,
+    prefix: '/admin/',
+    // 管理台入口不缓存，避免升级后浏览器继续使用旧版本 bundle。
+    maxAge: 0,
+    immutable: false,
+    decorateReply: !hasWebDist,
+  });
+  app.get('/admin', async (_req, reply) => reply.redirect('/admin/'));
+}
+
+// GM 后台上传的野怪/NPC 形象素材，落盘在数据目录下并对外提供。
+await app.register(fastifyStatic, {
+  root: assetsRoot,
+  prefix: '/custom-assets/',
+  maxAge: 0,
+  immutable: false,
+  decorateReply: !hasWebDist && !hasAdminDist,
+});
+
+if (hasWebDist || hasAdminDist) {
   app.setNotFoundHandler((req, reply) => {
     if (req.url.startsWith('/api/') || req.url.startsWith('/ws')) {
       return reply.status(404).send({ error: 'Not Found' });
     }
-    return reply.sendFile('index.html');
+    if (req.url.startsWith('/custom-assets/')) {
+      return reply.status(404).send({ error: 'Not Found' });
+    }
+    if (req.url === '/admin') {
+      return reply.redirect('/admin/');
+    }
+    if (req.url.startsWith('/admin/')) {
+      if (!hasAdminDist) return reply.status(404).send({ error: 'Not Found' });
+      return hasWebDist
+        ? reply.sendFile('index.html', adminDistDir)
+        : reply.sendFile('index.html');
+    }
+    if (hasWebDist) {
+      return reply.sendFile('index.html');
+    }
+    return reply.status(404).send({ error: 'Not Found' });
   });
 }
 

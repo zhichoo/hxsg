@@ -21,6 +21,16 @@
       "method": "GET",
       "auth": "auto"
     },
+    "contentOverrides": {
+      "url": "__API_BASE__/api/content/overrides",
+      "method": "GET",
+      "auth": "none"
+    },
+    "contentAssets": {
+      "url": "__API_BASE__/api/content/assets",
+      "method": "GET",
+      "auth": "none"
+    },
     "me": {
       "url": "__API_BASE__/api/me",
       "method": "GET",

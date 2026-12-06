@@ -219,22 +219,25 @@ export default function App() {
     }
   };
 
-  const handleStartBattle = async (enemyGroupId: string) => {
+  const handleStartBattle = async (enemyGroupId: string, randomize = false) => {
     try {
       let res: { battle: BattleState };
       const rt = realtimeRef.current;
       if (rt?.isConnected()) {
         try {
-          res = await rt.request<{ battle: BattleState }>('battle:start', { enemyGroupId });
+          res = await rt.request<{ battle: BattleState }>('battle:start', {
+            enemyGroupId,
+            randomize,
+          });
         } catch (err) {
           if (err instanceof WsTransportError) {
-            res = await api.startBattle(realmId, enemyGroupId);
+            res = await api.startBattle(realmId, enemyGroupId, randomize);
           } else {
             throw err;
           }
         }
       } else {
-        res = await api.startBattle(realmId, enemyGroupId);
+        res = await api.startBattle(realmId, enemyGroupId, randomize);
       }
       setBattle(res.battle);
       setSubPanel(null);

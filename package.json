@@ -5,10 +5,11 @@
   "type": "module",
   "scripts": {
     "assets:sync": "node scripts/sync-assets.mjs",
-    "dev": "pnpm --parallel --filter @hxsg/server --filter @hxsg/web dev",
+    "dev": "pnpm --parallel --filter @hxsg/server --filter @hxsg/web --filter @hxsg/admin dev",
     "dev:server": "pnpm --filter @hxsg/server dev",
     "dev:web": "pnpm --filter @hxsg/web dev",
-    "build": "pnpm --filter @hxsg/shared build && pnpm --filter @hxsg/server build && pnpm --filter @hxsg/web build",
+    "dev:admin": "pnpm --filter @hxsg/admin dev",
+    "build": "pnpm --filter @hxsg/shared build && pnpm --filter @hxsg/server build && pnpm --filter @hxsg/web build && pnpm --filter @hxsg/admin build",
     "build:mapp": "pnpm --filter @hxsg/shared build && pnpm --filter @hxsg/web build:mapp",
     "build:mapp:debug": "pnpm --filter @hxsg/shared build && pnpm --filter @hxsg/web build:mapp:debug",
     "typecheck": "pnpm -r typecheck"
