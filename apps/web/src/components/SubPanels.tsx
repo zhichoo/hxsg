@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  calcDefenseMitigation,
+  calcRoleStats,
   CRAFT_RECIPES,
   EQUIPMENT_SLOT_LABELS,
   EQUIPMENT_TEMPLATES,
@@ -8,9 +10,14 @@ import {
   GENERAL_SKILL_BOOKS,
   GENERAL_TEMPLATES,
   getTowerFloorMeta,
+  GUILD_CREATE_LEVEL,
+  GUILD_CREATE_SILVER,
+  GUILD_DONATE_SILVER_PER_CONTRIBUTION,
+  GUILD_MEMBER_LIMIT,
   ITEMS,
   MAPS,
   ROLE_CLASS_META,
+  SKILLS,
   type BattleState,
   type CasinoStateView,
   type CharacterView,
@@ -18,6 +25,10 @@ import {
   type EquipmentSlot,
   type EquipmentView,
   type FriendView,
+  type GuildRank,
+  type GuildSummaryView,
+  type GuildView,
+  type GuildWarStateView,
   type MailView,
   type MarketListingKind,
   type MarketListingView,
@@ -25,8 +36,9 @@ import {
   type RankEntry,
   type TreasureDigResult,
 } from '@hxsg/shared';
-import { api } from '../api';
+import { api, type GuildActionResponse } from '../api';
 import { AssetBg, AssetImg } from './AssetImg';
+import { CodexPanel } from './CodexPanel';
 import { PixelSprite } from './PixelSprite';
 
 export type SubPanelType =
@@ -45,8 +57,10 @@ export type SubPanelType =
   | 'inspect'
   | 'rank'
   | 'shop'
+  | 'codex'
   | 'blacksmith'
   | 'tavern'
+  | 'guild'
   | 'notice';
 
 const QUALITY_COLOR: Record<EquipmentQuality, string> = {
@@ -120,9 +134,17 @@ const TITLES: Record<SubPanelType, string> = {
   inspect: '侠士资料',
   rank: '排行榜与擂台',
   shop: '回春药铺',
+  codex: '图鉴',
   blacksmith: '铁匠铺与马市',
   tavern: '许昌招贤馆',
+  guild: '帮派',
   notice: '游戏公告',
+};
+
+const GUILD_RANK_LABEL: Record<GuildRank, string> = {
+  leader: '帮主',
+  vice: '副帮主',
+  member: '成员',
 };
 
 export function SubPanels({
@@ -137,13 +159,22 @@ export function SubPanels({
   onClose,
   onNotify,
 }: SubPanelsProps) {
-  const [statusTab, setStatusTab] = useState<'stats' | 'resist' | 'skills'>('stats');
+  const [statusTab, setStatusTab] = useState<'stats' | 'detail' | 'resist' | 'skills'>('stats');
   const [bagTab, setBagTab] = useState<'equip' | 'consumable'>('equip');
   const [smithTab, setSmithTab] = useState<'gear' | 'mount' | 'craft'>('gear');
   const [tavernTab, setTavernTab] = useState<'recruit' | 'books'>('recruit');
   const [learningGenId, setLearningGenId] = useState<number | null>(null);
+  const [detailGenId, setDetailGenId] = useState<number | null>(null);
   const [friends, setFriends] = useState<FriendView[]>([]);
   const [friendNameInput, setFriendNameInput] = useState('');
+  const [guild, setGuild] = useState<GuildView | null>(null);
+  const [guildList, setGuildList] = useState<GuildSummaryView[]>([]);
+  const [guildNameInput, setGuildNameInput] = useState('');
+  const [guildApplyMessage, setGuildApplyMessage] = useState('');
+  const [guildNoticeInput, setGuildNoticeInput] = useState('');
+  const [guildDonateInput, setGuildDonateInput] = useState('1000');
+  const [guildTab, setGuildTab] = useState<'info' | 'warehouse' | 'tasks' | 'war'>('info');
+  const [guildWar, setGuildWar] = useState<GuildWarStateView | null>(null);
   const [inspectedPlayer, setInspectedPlayer] = useState<PlayerInspectView | null>(null);
   const [questTab, setQuestTab] = useState<'main' | 'paohuan'>(
     panel === 'paohuan' ? 'paohuan' : 'main',
@@ -286,6 +317,16 @@ export function SubPanels({
         .then((r) => setFriends(r.friends))
         .catch((e: Error) => onNotify(e.message));
     }
+    if (panel === 'guild') {
+      Promise.all([api.getMyGuild(realmId), api.getGuilds(realmId), api.getGuildWar(realmId)])
+        .then(([mine, all, war]) => {
+          setGuild(mine.guild);
+          setGuildList(all.guilds);
+          setGuildNoticeInput(mine.guild?.notice ?? '');
+          setGuildWar(war.state);
+        })
+        .catch((e: Error) => onNotify(e.message));
+    }
     if (panel === 'inspect' && inspectPlayerId) {
       setInspectedPlayer(null);
       api
@@ -303,6 +344,80 @@ export function SubPanels({
       onNotify(okMsg);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '操作失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const refreshGuildData = async () => {
+    const [mine, all, war] = await Promise.all([
+      api.getMyGuild(realmId),
+      api.getGuilds(realmId),
+      api.getGuildWar(realmId),
+    ]);
+    setGuild(mine.guild);
+    setGuildList(all.guilds);
+    setGuildNoticeInput(mine.guild?.notice ?? '');
+    setGuildWar(war.state);
+  };
+
+  const runGuild = async (fn: () => Promise<GuildActionResponse>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await fn();
+      if (res.character) onUpdateCharacter(res.character);
+      onNotify(res.message);
+      await refreshGuildData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '操作失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const promptQuantity = (title: string): number | null => {
+    const input = window.prompt(`${title}数量`, '1');
+    if (input === null) return null;
+    const qty = Math.floor(Number(input));
+    if (!Number.isFinite(qty) || qty <= 0) {
+      onNotify('请输入有效的数量');
+      return null;
+    }
+    return qty;
+  };
+
+  const depositGuildItem = (itemId: string, name: string) => {
+    const qty = promptQuantity(`存入【${name}】`);
+    if (qty === null) return;
+    void runGuild(() => api.depositGuildItem(realmId, itemId, qty));
+  };
+
+  const withdrawGuildItem = (itemId: string, name: string) => {
+    const qty = promptQuantity(`取出【${name}】`);
+    if (qty === null) return;
+    void runGuild(() => api.withdrawGuildItem(realmId, itemId, qty));
+  };
+
+  const redeemGuildItem = (itemId: string, name: string, cost: number) => {
+    const qty = promptQuantity(`兑换【${name}】（每件消耗 ${cost} 贡献）`);
+    if (qty === null) return;
+    void runGuild(() => api.redeemGuildItem(realmId, itemId, qty));
+  };
+
+  const claimGuildTask = (taskId: string) => {
+    void runGuild(() => api.claimGuildTask(realmId, taskId));
+  };
+
+  const startGuildWarChallenge = async (strongholdId: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await api.challengeGuildWar(realmId, strongholdId);
+      onEnterBattle?.(res.battle);
+      await refreshGuildData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '发起帮战失败');
     } finally {
       setBusy(false);
     }
@@ -346,10 +461,11 @@ export function SubPanels({
           {panel === 'status' && (
             <div className="space-y-2.5">
               {/* Sub-tabs */}
-              <div className="grid grid-cols-3 gap-1.5 text-xs">
+              <div className="grid grid-cols-4 gap-1.5 text-xs">
                 {(
                   [
                     ['stats', `属性加点${character.alloc.freePoints > 0 ? `(${character.alloc.freePoints})` : ''}`],
+                    ['detail', '战斗详情'],
                     ['resist', `抗性配点${character.resist.freePoints > 0 ? `(${character.resist.freePoints})` : ''}`],
                     ['skills', '技能熟练'],
                   ] as const
@@ -550,6 +666,121 @@ export function SubPanels({
                 </div>
               )}
 
+              {statusTab === 'detail' && (() => {
+                const base = calcRoleStats(
+                  character.roleClass,
+                  character.level,
+                  character.alloc,
+                  character.rebirth,
+                );
+                const equip = character.equipBonus;
+                const defPct = calcDefenseMitigation(character.def, character.level) * 100;
+                const rows = [
+                  ['气血', base.maxHp, equip.hp, character.maxHp],
+                  ['精力', base.maxMp, equip.mp, character.maxMp],
+                  ['攻击', base.atk, equip.atk, character.atk],
+                  ['速度', base.spd, equip.spd, character.spd],
+                  ['防御', base.def, equip.def, character.def],
+                ] as const;
+                const resistRows = [
+                  ['phys', '抗物理', character.resistBreakdown.phys, '减免普攻与武士物理技能伤害'],
+                  ['chaos', '抗乱', character.resistBreakdown.chaos, '抵御文人「离间计」混乱控制'],
+                  ['seal', '抗封', character.resistBreakdown.seal, '抵御文人「定身计」封印控制'],
+                  ['trap', '抗围', character.resistBreakdown.trap, '抵御文人或怪物「画地为牢」围困'],
+                  ['magic', '抗法术', character.resistBreakdown.magic, '减免雷法 / 火计 / 呼风唤雨伤害'],
+                ] as const;
+                return (
+                  <div className="space-y-2.5 text-xs">
+                    <div className="p-2.5 bg-[#230629]/90 border border-[#b68d3a] space-y-1.5">
+                      <div className="font-bold text-[#ffe678]">属性构成</div>
+                      <div className="grid grid-cols-12 gap-1 text-[10.5px] text-[#c9b8d0]">
+                        <span className="col-span-3">项目</span>
+                        <span className="col-span-3 text-right">基础</span>
+                        <span className="col-span-3 text-right">装备/套装</span>
+                        <span className="col-span-3 text-right">最终</span>
+                      </div>
+                      {rows.map(([label, b, e, f]) => (
+                        <div
+                          key={label}
+                          className="grid grid-cols-12 gap-1 border-t border-white/10 py-1"
+                        >
+                          <span className="col-span-3 text-white font-bold">{label}</span>
+                          <span className="col-span-3 text-right text-[#e7cfbb]">{b}</span>
+                          <span className="col-span-3 text-right text-[#7dff92]">
+                            {e > 0 ? `+${e}` : '—'}
+                          </span>
+                          <span className="col-span-3 text-right text-[#ffe678] font-bold">{f}</span>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="p-2.5 bg-[#230629]/90 border border-[#b68d3a] space-y-1.5">
+                      <div className="font-bold text-[#ffe678]">战斗参数</div>
+                      <div className="flex justify-between">
+                        <span>防御减伤（同等级）</span>
+                        <span className="text-[#87e8ff] font-bold">{defPct.toFixed(1)}%</span>
+                      </div>
+                      <div className="text-[10.5px] text-[#b8a5bf]">
+                        防御减伤上限 35%，与抗性、防御姿态乘算叠加。
+                      </div>
+                      <div className="flex justify-between">
+                        <span>暴击率 / 暴击伤害</span>
+                        <span>14% / 155%</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>防御姿态</span>
+                        <span>受到伤害 -50%</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>围困 / 破甲</span>
+                        <span>受到伤害 +25% / +28%</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>伤害抗性硬上限</span>
+                        <span>85%</span>
+                      </div>
+                      {character.rebirth >= 2 && (
+                        <div className="text-[10.5px] text-[#ffb86b]">
+                          抗性上限 {75 + character.rebirth * 10}%：超出 85% 的部分只提升控制抵抗，不再增加伤害减免。
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="p-2.5 bg-[#230629]/90 border border-[#b68d3a] space-y-2">
+                      <div className="font-bold text-[#ffe678]">抗性明细</div>
+                      <div className="grid grid-cols-12 gap-1 text-[10px] text-[#c9b8d0]">
+                        <span className="col-span-3">类型</span>
+                        <span className="col-span-2 text-right">配点</span>
+                        <span className="col-span-3 text-right">装备/套装</span>
+                        <span className="col-span-2 text-right">最终</span>
+                        <span className="col-span-2 text-right">上限</span>
+                      </div>
+                      {resistRows.map(([key, label, r, tip]) => (
+                        <div key={key} className="border-t border-white/10 pt-1">
+                          <div className="grid grid-cols-12 gap-1 items-center">
+                            <span className="col-span-3 text-white font-bold">{label}</span>
+                            <span className="col-span-2 text-right text-[#e7cfbb]">
+                              {r.allocated}%
+                            </span>
+                            <span className="col-span-3 text-right text-[#7dff92]">
+                              {r.equipment > 0 ? `+${r.equipment}%` : '—'}
+                            </span>
+                            <span className="col-span-2 text-right text-[#87e8ff] font-bold">
+                              {r.final}%
+                            </span>
+                            <span className="col-span-2 text-right text-[#c9b8d0]">{r.cap}%</span>
+                          </div>
+                          <div className="text-[10px] text-[#a88fb0]">{tip}</div>
+                        </div>
+                      ))}
+                      <div className="text-[10px] text-[#ffb86b]">
+                        高难首领可穿透部分抗性；抗围对文人及怪物施放的「画地为牢」均生效。
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
               {statusTab === 'resist' && (() => {
                 const resCap = 75 + (character.rebirth ?? 0) * 10;
                 return (
@@ -562,7 +793,7 @@ export function SubPanels({
                       ['phys', '抗物理', '减免物理普攻与武士技能伤害', character.resist.phys],
                       ['chaos', '抗乱', '抵御文人「离间计」混乱控制', character.resist.chaos],
                       ['seal', '抗封', '抵御文人「定身计」封印控制', character.resist.seal],
-                      ['trap', '抗围', '抵御文人「画地为牢」围困', character.resist.trap],
+                      ['trap', '抗围', '抵御文人或怪物「画地为牢」围困', character.resist.trap],
                       ['magic', '抗法术', '减免雷法/火计/呼风唤雨伤害', character.resist.magic],
                     ] as const
                   ).map(([key, label, tip, pct]) => (
@@ -837,11 +1068,20 @@ export function SubPanels({
                       key={it.itemId}
                       className="p-2 bg-[#27082e]/90 border border-[#8e6299] flex items-center justify-between gap-2"
                     >
-                      <div>
-                        <div className="font-bold text-[#ffe780]">
-                          {it.name} <span className="text-white text-xs">×{it.quantity}</span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        {ITEMS[it.itemId]?.icon && (
+                          <AssetImg
+                            path={ITEMS[it.itemId]!.icon!}
+                            alt=""
+                            className="w-7 h-7 shrink-0 pixelated"
+                          />
+                        )}
+                        <div>
+                          <div className="font-bold text-[#ffe780]">
+                            {it.name} <span className="text-white text-xs">×{it.quantity}</span>
+                          </div>
+                          <div className="text-[11px] text-[#e0c7e8]">{it.desc}</div>
                         </div>
-                        <div className="text-[11px] text-[#e0c7e8]">{it.desc}</div>
                       </div>
                       {it.itemId === 'baotu' ? (
                         <button
@@ -1022,7 +1262,7 @@ export function SubPanels({
                     {character.equipment.length === 0 ? (
                       <div className="text-[#c5aacf] text-center py-2">暂无可重铸装备</div>
                     ) : (
-                      character.equipment.slice(0, 15).map((eq) => (
+                      character.equipment.map((eq) => (
                         <div
                           key={eq.id}
                           className="p-1.5 bg-[#2a0a32] border border-[#754d80] flex items-center justify-between gap-2"
@@ -1089,6 +1329,11 @@ export function SubPanels({
                   (it) => Boolean(GENERAL_SKILL_BOOKS[it.itemId]) && it.quantity > 0,
                 );
                 const showBooks = learningGenId === g.id;
+                const detailOpen = detailGenId === g.id;
+                const skillDef = SKILLS.find((s) => s.id === g.skillId);
+                const skill2Def = g.skill2Id
+                  ? SKILLS.find((s) => s.id === g.skill2Id)
+                  : undefined;
                 return (
                   <div
                     key={g.id}
@@ -1153,6 +1398,13 @@ export function SubPanels({
                                 攻血+{g.intimacyStatPct}% 全抗+{g.intimacyResistBonus}%
                               </span>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => setDetailGenId(detailOpen ? null : g.id)}
+                              className="px-1.5 py-0.5 border border-[#87e8ff] text-[#9be8ff] bg-[#173a44]"
+                            >
+                              {detailOpen ? '收起详情' : '属性详情'}
+                            </button>
                           </div>
                         </div>
                       </div>
@@ -1195,6 +1447,100 @@ export function SubPanels({
                         )}
                       </div>
                     </div>
+
+                    {detailOpen && (
+                      <div className="p-2 bg-[#1c0522]/95 border border-[#87e8ff]/50 space-y-1.5 text-[11px]">
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-[#9be8ff]">属性详情</span>
+                          <span className="text-[10px] text-[#a88fb0]">防御减伤上限 35%</span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1">
+                          <div>
+                            气血 <span className="text-white">{g.maxHp}</span>
+                          </div>
+                          <div>
+                            精力 <span className="text-white">{g.maxMp}</span>
+                          </div>
+                          <div>
+                            攻击 <span className="text-white">{g.atk}</span>
+                          </div>
+                          <div>
+                            速度 <span className="text-white">{g.spd}</span>
+                          </div>
+                          <div>
+                            防御 <span className="text-white">{g.def}</span>
+                          </div>
+                          <div>
+                            减伤{' '}
+                            <span className="text-[#87e8ff]">
+                              {(calcDefenseMitigation(g.def, g.level) * 100).toFixed(1)}%
+                            </span>
+                          </div>
+                        </div>
+                        <div className="border-t border-white/10 pt-1">
+                          <div className="text-[#ffde7d] font-bold mb-0.5">
+                            抗性（含转生/默契）
+                          </div>
+                          <div className="grid grid-cols-5 gap-1 text-center">
+                            <div>
+                              物
+                              <br />
+                              <span className="text-[#87e8ff]">{g.resist.phys}%</span>
+                            </div>
+                            <div>
+                              乱
+                              <br />
+                              <span className="text-[#87e8ff]">{g.resist.chaos}%</span>
+                            </div>
+                            <div>
+                              封
+                              <br />
+                              <span className="text-[#87e8ff]">{g.resist.seal}%</span>
+                            </div>
+                            <div>
+                              围
+                              <br />
+                              <span className="text-[#87e8ff]">{g.resist.trap}%</span>
+                            </div>
+                            <div>
+                              法
+                              <br />
+                              <span className="text-[#87e8ff]">{g.resist.magic}%</span>
+                            </div>
+                          </div>
+                          <div className="text-[10px] text-[#a88fb0] mt-0.5">
+                            基础物/法 {5 + g.rebirth * 6}%，乱/封/围 {10 + g.rebirth * 8}%，默契全抗 +
+                            {g.intimacyResistBonus}%。
+                          </div>
+                        </div>
+                        <div className="border-t border-white/10 pt-1 space-y-0.5">
+                          <div>
+                            忠诚 {g.loyalty}/100：低于 30 时每回合有 35% 概率拒绝出手。
+                          </div>
+                          <div>
+                            默契 {g.intimacy}/100（{g.intimacyTitle}）：攻血 +{g.intimacyStatPct}%，
+                            全抗 +{g.intimacyResistBonus}%。
+                          </div>
+                        </div>
+                        <div className="border-t border-white/10 pt-1 space-y-0.5">
+                          <div className="text-[#ffde7d] font-bold">技能</div>
+                          <div>
+                            专属【{g.skillName}】
+                            {skillDef?.desc ? (
+                              <span className="text-[#cbb0d4]">：{skillDef.desc}</span>
+                            ) : null}
+                          </div>
+                          {g.skill2Name && (
+                            <div>
+                              秘籍【{g.skill2Name}】
+                              {skill2Def?.desc ? (
+                                <span className="text-[#cbb0d4]">：{skill2Def.desc}</span>
+                              ) : null}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
 
                     {/* Cultivation actions: 喂经验丹 / 洗髓 / 转生 / 解雇 */}
                     <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-white/10">
@@ -1462,29 +1808,37 @@ export function SubPanels({
           )}
 
           {/* PHARMACY SHOP */}
-          {panel === 'shop' && (
-            <div className="space-y-2">
+          {panel === 'shop' && (            <div className="space-y-2">
               <div className="text-xs text-[#ffe27a] flex items-center justify-between">
                 <span>银两：{character.silver} 两</span>
                 <span className="text-[#ffd24d]">金砖：{character.gold} 金</span>
               </div>
               {Object.values(ITEMS)
-                .filter((it) => !GENERAL_SKILL_BOOKS[it.itemId])
+                .filter((it) => !GENERAL_SKILL_BOOKS[it.itemId] && it.shopAvailable !== false)
                 .map((it) => (
                 <div
                   key={it.itemId}
                   className="p-2 bg-[#27082e]/90 border border-[#8e6299] flex items-center justify-between gap-2"
                 >
-                  <div>
-                    <div className="font-bold text-[#ffe678]">
-                      {it.name}{' '}
-                      {it.priceGold ? (
-                        <span className="text-[#ffd24d] text-xs">{it.priceGold} 金/个</span>
-                      ) : (
-                        <span className="text-[#a4e8ff] text-xs">{it.priceSilver} 银/个</span>
-                      )}
+                  <div className="flex items-center gap-2 min-w-0">
+                    {it.icon && (
+                      <AssetImg
+                        path={it.icon}
+                        alt=""
+                        className="w-8 h-8 shrink-0 pixelated"
+                      />
+                    )}
+                    <div>
+                      <div className="font-bold text-[#ffe678]">
+                        {it.name}{' '}
+                        {it.priceGold ? (
+                          <span className="text-[#ffd24d] text-xs">{it.priceGold} 金/个</span>
+                        ) : (
+                          <span className="text-[#a4e8ff] text-xs">{it.priceSilver} 银/个</span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-[#e0c7e8]">{it.desc}</div>
                     </div>
-                    <div className="text-[11px] text-[#e0c7e8]">{it.desc}</div>
                   </div>
                   <button
                     type="button"
@@ -3037,6 +3391,647 @@ export function SubPanels({
             );
           })()}
 
+          {/* GUILD PANEL */}
+          {panel === 'guild' && (
+            <div className="space-y-2.5 text-xs">
+              {!guild ? (
+                <>
+                  <div className="p-2.5 bg-[#26072d]/90 border border-[#9d6fa8] space-y-2">
+                    <div className="font-bold text-[#ffe678]">创建帮派</div>
+                    <div className="text-[11px] text-[#e6d0ed]">
+                      需等级 ≥ {GUILD_CREATE_LEVEL} 级，消耗 {GUILD_CREATE_SILVER} 银两，人数上限{' '}
+                      {GUILD_MEMBER_LIMIT} 人。
+                    </div>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        maxLength={12}
+                        value={guildNameInput}
+                        onChange={(e) => setGuildNameInput(e.target.value)}
+                        placeholder="输入帮派名称（2-12 字）"
+                        className="flex-1 min-w-0 px-2 py-1.5 bg-[#120416] border border-[#9e7430] text-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy || guildNameInput.trim().length < 2}
+                        onClick={() =>
+                          void runGuild(() => api.createGuild(realmId, guildNameInput.trim()))
+                        }
+                        className="hx-btn-gold px-3 py-1 shrink-0"
+                      >
+                        创建
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="font-bold text-[#ffe678]">帮派列表</div>
+                  {guildList.length === 0 ? (
+                    <div className="text-center text-[#d2bad8] py-6">
+                      本区暂无帮派，快来创建第一个帮派吧！
+                    </div>
+                  ) : (
+                    guildList.map((g) => (
+                      <div
+                        key={g.id}
+                        className="p-2 bg-[#26072d]/90 border border-[#9d6fa8] space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-[#ffe678] truncate">{g.name}</span>
+                          <span className="text-[11px] text-[#d8c3de] shrink-0">
+                            {g.memberCount}/{GUILD_MEMBER_LIMIT} 人 · 资金 {g.funds}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#e6d0ed]">帮主：{g.leaderName}</div>
+                        {g.notice && (
+                          <div className="text-[11px] text-[#c9e7ff]">公告：{g.notice}</div>
+                        )}
+                        <div className="flex gap-1.5 pt-0.5">
+                          {!g.applying && (
+                            <input
+                              type="text"
+                              maxLength={50}
+                              value={guildApplyMessage}
+                              onChange={(e) => setGuildApplyMessage(e.target.value)}
+                              placeholder="申请留言（可选）"
+                              className="flex-1 min-w-0 px-2 py-1 bg-[#120416] border border-[#6f5078] text-[11px] text-white"
+                            />
+                          )}
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void runGuild(() =>
+                                g.applying
+                                  ? api.cancelGuildApplication(realmId, g.id)
+                                  : api.applyGuild(realmId, g.id, guildApplyMessage.trim()),
+                              )
+                            }
+                            className={`px-2.5 py-1 text-[11px] font-bold border shrink-0 ${
+                              g.applying
+                                ? 'bg-[#4a1a1f] border-[#b8666e] text-[#ffd4d8]'
+                                : 'bg-[#6e247c] border-[#e396f0] text-[#ffe6ff]'
+                            }`}
+                          >
+                            {g.applying ? '取消申请' : '申请入帮'}
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="grid grid-cols-4 gap-1">
+                    {([
+                      ['info', '帮派'],
+                      ['warehouse', '仓库'],
+                      ['tasks', '任务'],
+                      ['war', '帮战'],
+                    ] as const).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setGuildTab(id)}
+                        className={`py-1 text-[12px] font-bold border ${
+                          guildTab === id
+                            ? 'bg-[#6e247c] border-[#e396f0] text-[#ffe6ff]'
+                            : 'bg-[#26072d] border-[#7c5a86] text-[#d8c3de]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  {guildTab === 'info' && (
+                    <>
+                  <div className="p-2.5 bg-[#26072d]/90 border border-[#d6ab48] space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-[#ffe678] text-sm">{guild.name}</span>
+                      <span className="text-[11px] text-[#d8c3de]">
+                        {guild.memberCount}/{guild.memberLimit} 人 · 资金 {guild.funds}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[#e6d0ed]">
+                      帮主：{guild.leaderName} · 我的职位：{GUILD_RANK_LABEL[guild.myRank]} · 贡献：
+                      {guild.myContribution}
+                    </div>
+                  </div>
+
+                  <div className="p-2 bg-[#1f0a26]/80 border border-[#7c5a86] space-y-1">
+                    <div className="font-bold text-[#ffe678]">帮派公告</div>
+                    {guild.myRank === 'leader' || guild.myRank === 'vice' ? (
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          maxLength={200}
+                          value={guildNoticeInput}
+                          onChange={(e) => setGuildNoticeInput(e.target.value)}
+                          placeholder="填写帮派公告..."
+                          className="flex-1 min-w-0 px-2 py-1 bg-[#120416] border border-[#6f5078] text-[11px] text-white"
+                        />
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void runGuild(() => api.setGuildNotice(realmId, guildNoticeInput.trim()))
+                          }
+                          className="hx-btn-gold px-2.5 py-1 text-[11px] shrink-0"
+                        >
+                          保存
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-[#c9e7ff] whitespace-pre-wrap">
+                        {guild.notice || '暂无公告'}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="p-2 bg-[#1f0a26]/80 border border-[#7c5a86] space-y-1">
+                    <div className="font-bold text-[#ffe678]">捐献银两</div>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="number"
+                        min={1}
+                        value={guildDonateInput}
+                        onChange={(e) => setGuildDonateInput(e.target.value)}
+                        className="flex-1 min-w-0 px-2 py-1 bg-[#120416] border border-[#6f5078] text-[11px] text-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void runGuild(() =>
+                            api.donateToGuild(realmId, Number(guildDonateInput)),
+                          )
+                        }
+                        className="hx-btn-gold px-2.5 py-1 text-[11px] shrink-0"
+                      >
+                        捐献
+                      </button>
+                    </div>
+                    <div className="text-[10.5px] text-[#b8a5bf]">
+                      每捐献 {GUILD_DONATE_SILVER_PER_CONTRIBUTION} 银两获得 1
+                      点帮派贡献（当前银两 {character.silver}）。
+                    </div>
+                  </div>
+
+                  <div className="font-bold text-[#ffe678]">帮派成员</div>
+                  <div className="space-y-1.5">
+                    {guild.members.map((m) => {
+                      const isSelf = m.characterId === character.id;
+                      const canKick =
+                        !isSelf &&
+                        m.rank !== 'leader' &&
+                        (guild.myRank === 'leader' ||
+                          (guild.myRank === 'vice' && m.rank === 'member'));
+                      return (
+                        <div
+                          key={m.characterId}
+                          className="p-2 bg-[#26072d]/90 border border-[#7c5a86] flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-bold text-[#ffe678] truncate">
+                              {m.name}
+                              <span className="ml-1 text-[10px] px-1 border border-[#c8a95a] text-[#ffeeb0]">
+                                {GUILD_RANK_LABEL[m.rank]}
+                              </span>
+                              <span
+                                className={`ml-1 text-[10px] px-1 border ${
+                                  m.online
+                                    ? 'bg-[#174d24] border-[#7dff92] text-[#d6ffe0]'
+                                    : 'bg-[#2e2033] border-[#7d6885] text-[#b8a5bf]'
+                                }`}
+                              >
+                                {m.online ? '在线' : '离线'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-[#e6d0ed]">
+                              Lv.{m.level} · 贡献 {m.contribution}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {guild.myRank === 'leader' && !isSelf && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void runGuild(() =>
+                                      api.setGuildMemberRank(
+                                        realmId,
+                                        m.characterId,
+                                        m.rank === 'vice' ? 'member' : 'vice',
+                                      ),
+                                    )
+                                  }
+                                  className="px-1.5 py-0.5 text-[10.5px] bg-[#2c4a7a] border border-[#8bc0ff] text-[#e6f2ff]"
+                                >
+                                  {m.rank === 'vice' ? '撤副' : '升副'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    if (window.confirm(`确定将帮主转让给「${m.name}」？`)) {
+                                      void runGuild(() =>
+                                        api.transferGuildLeader(realmId, m.characterId),
+                                      );
+                                    }
+                                  }}
+                                  className="px-1.5 py-0.5 text-[10.5px] bg-[#6b4f12] border border-[#ffd85c] text-[#fff6cc]"
+                                >
+                                  传位
+                                </button>
+                              </>
+                            )}
+                            {canKick && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  if (window.confirm(`确定将「${m.name}」移出帮派？`)) {
+                                    void runGuild(() => api.kickGuildMember(realmId, m.characterId));
+                                  }
+                                }}
+                                className="px-1.5 py-0.5 text-[10.5px] bg-[#4a1a1f] border border-[#b8666e] text-[#ffd4d8]"
+                              >
+                                踢出
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {guild.applications.length > 0 && (
+                    <>
+                      <div className="font-bold text-[#ffe678]">入帮申请</div>
+                      <div className="space-y-1.5">
+                        {guild.applications.map((a) => (
+                          <div
+                            key={a.characterId}
+                            className="p-2 bg-[#26072d]/90 border border-[#9d6fa8] flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-bold text-[#ffe678] truncate">
+                                {a.name} <span className="text-[11px]">Lv.{a.level}</span>
+                              </div>
+                              {a.message && (
+                                <div className="text-[11px] text-[#c9e7ff] truncate">
+                                  {a.message}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void runGuild(() => api.approveGuildMember(realmId, a.characterId))
+                                }
+                                className="px-2 py-0.5 text-[10.5px] bg-[#174d24] border border-[#7dff92] text-[#d6ffe0]"
+                              >
+                                批准
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void runGuild(() => api.rejectGuildMember(realmId, a.characterId))
+                                }
+                                className="px-2 py-0.5 text-[10.5px] bg-[#4a1a1f] border border-[#b8666e] text-[#ffd4d8]"
+                              >
+                                拒绝
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
+
+                  <div className="pt-1">
+                    {guild.myRank !== 'leader' ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          if (window.confirm('确定退出帮派？')) {
+                            void runGuild(() => api.leaveGuild(realmId));
+                          }
+                        }}
+                        className="w-full py-1.5 text-[12px] bg-[#4a1a1f] border border-[#b8666e] text-[#ffd4d8] font-bold"
+                      >
+                        退出帮派
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          if (window.confirm('确定解散帮派？此操作不可恢复！')) {
+                            void runGuild(() => api.disbandGuild(realmId));
+                          }
+                        }}
+                        className="w-full py-1.5 text-[12px] bg-[#5a0f16] border border-[#ff7d8a] text-[#ffd4d8] font-bold"
+                      >
+                        解散帮派
+                      </button>
+                    )}
+                  </div>
+                    </>
+                  )}
+                  {guildTab === 'warehouse' && (
+                    <>
+                      <div className="font-bold text-[#ffe678]">帮派仓库</div>
+                      {guild.warehouse.length === 0 ? (
+                        <div className="text-center text-[#d2bad8] py-3">
+                          仓库空空如也，成员可存入物品。
+                        </div>
+                      ) : (
+                        <div className="space-y-1">
+                          {guild.warehouse.map((it) => (
+                            <div
+                              key={it.itemId}
+                              className="p-2 bg-[#26072d]/90 border border-[#7c5a86] flex items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-bold text-[#ffe678] truncate">
+                                  {it.name} ×{it.quantity}
+                                </div>
+                                <div className="text-[10.5px] text-[#c9b8d0] truncate">
+                                  {it.desc}
+                                </div>
+                                <div className="text-[10px] text-[#9fe7b1]">
+                                  兑换需贡献 {it.contributionCost}/件
+                                </div>
+                              </div>
+                              {guild.myRank === 'leader' || guild.myRank === 'vice' ? (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => withdrawGuildItem(it.itemId, it.name)}
+                                  className="px-2 py-0.5 text-[10.5px] bg-[#6b4f12] border border-[#ffd85c] text-[#fff6cc] shrink-0"
+                                >
+                                  取出
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={busy || guild.myContribution < it.contributionCost}
+                                  onClick={() =>
+                                    redeemGuildItem(it.itemId, it.name, it.contributionCost)
+                                  }
+                                  className="px-2 py-0.5 text-[10.5px] bg-[#4b2c63] border border-[#c89bff] text-[#f0e0ff] shrink-0 disabled:opacity-50"
+                                >
+                                  兑换
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="font-bold text-[#ffe678] pt-1">我的行囊</div>
+                      {character.inventory.length === 0 ? (
+                        <div className="text-center text-[#d2bad8] py-3">
+                          行囊中没有可存入的物品。
+                        </div>
+                      ) : (
+                        <div className="space-y-1">
+                          {character.inventory.map((it) => (
+                            <div
+                              key={it.itemId}
+                              className="p-2 bg-[#1f0a26]/80 border border-[#7c5a86] flex items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-bold text-[#ffe678] truncate">
+                                  {it.name} ×{it.quantity}
+                                </div>
+                                <div className="text-[10.5px] text-[#c9b8d0] truncate">
+                                  {it.desc}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => depositGuildItem(it.itemId, it.name)}
+                                className="px-2 py-0.5 text-[10.5px] bg-[#2c4a7a] border border-[#8bc0ff] text-[#e6f2ff] shrink-0"
+                              >
+                                存入
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="text-[10.5px] text-[#b8a5bf]">
+                        帮主、副帮主可免费取用；普通成员需消耗帮派贡献兑换（当前贡献{' '}
+                        {guild.myContribution}）。取出/兑换会扣回当日「充实府库」任务进度。
+                      </div>
+                    </>
+                  )}
+                  {guildTab === 'tasks' && (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-[#ffe678]">每日帮派任务</span>
+                        <span className="text-[10.5px] text-[#b8a5bf]">每日 00:00 重置</span>
+                      </div>
+                      {guild.tasks.map((t) => (
+                        <div
+                          key={t.id}
+                          className="p-2 bg-[#26072d]/90 border border-[#7c5a86] space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-[#ffe678] truncate">{t.title}</span>
+                            <span className="text-[10.5px] text-[#d8c3de] shrink-0">
+                              {t.progress}/{t.target}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[#e6d0ed]">{t.desc}</div>
+                          <div className="h-1.5 bg-[#120416] border border-[#5b4a62]">
+                            <div
+                              className="h-full bg-[#8a3aa0]"
+                              style={{
+                                width: `${Math.min(100, (t.progress / t.target) * 100)}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10.5px] text-[#c9b8d0]">
+                              奖励：贡献 {t.rewardContribution} · 银两 {t.rewardSilver}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={busy || t.claimed || t.progress < t.target}
+                              onClick={() => claimGuildTask(t.id)}
+                              className={`px-2 py-0.5 text-[10.5px] font-bold border shrink-0 ${
+                                t.claimed
+                                  ? 'bg-[#2e2033] border-[#7d6885] text-[#8b7a92]'
+                                  : t.progress >= t.target
+                                    ? 'bg-[#174d24] border-[#7dff92] text-[#d6ffe0]'
+                                    : 'bg-[#2e2033] border-[#7d6885] text-[#8b7a92]'
+                              }`}
+                            >
+                              {t.claimed ? '已领取' : '领取'}
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                  {guildTab === 'war' &&
+                    (guildWar ? (
+                      <>
+                        {guildWar.lastWeekSettlement && (
+                          <div className="p-2.5 bg-[#123a1e]/90 border border-[#7dff92] space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-[#c9ffd2] text-sm">
+                                上周帮战结算
+                              </span>
+                              <span className="text-[10.5px] text-[#a8d8b5]">
+                                {guildWar.lastWeekSettlement.weekKey} 周
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-[#d6ffe0]">
+                              {guildWar.lastWeekSettlement.participation
+                                ? '参与奖'
+                                : `帮派第 ${guildWar.lastWeekSettlement.rank} 名`}
+                              {' · '}占领 {guildWar.lastWeekSettlement.occupiedCount} 处 · 总积分{' '}
+                              {guildWar.lastWeekSettlement.totalPoints}
+                            </div>
+                            <div className="text-[10.5px] text-[#a8d8b5]">
+                              帮派资金 +{guildWar.lastWeekSettlement.rewardFunds} · 个人贡献 +
+                              {guildWar.lastWeekSettlement.rewardContribution} · 银两 +
+                              {guildWar.lastWeekSettlement.rewardSilver} · 元宝 +
+                              {guildWar.lastWeekSettlement.rewardGold}
+                            </div>
+                          </div>
+                        )}
+                        <div className="p-2.5 bg-[#26072d]/90 border border-[#d6ab48] space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-[#ffe678] text-sm">
+                              据点攻防 · 本周
+                            </span>
+                            <span className="text-[10.5px] text-[#b8a5bf]">周一 00:00 重置</span>
+                          </div>
+                          <div className="text-[11px] text-[#e6d0ed]">
+                            本帮总积分{' '}
+                            <span className="text-[#ffe678] font-bold">{guildWar.guildPoints}</span>
+                            {' · '}占领{' '}
+                            <span className="text-[#ffe678] font-bold">
+                              {guildWar.occupiedCount}
+                            </span>{' '}
+                            处
+                            {guildWar.guildRank ? ` · 区服第 ${guildWar.guildRank} 名` : ''}
+                          </div>
+                          <div className="text-[11px] text-[#e6d0ed]">
+                            我的积分 {guildWar.myPoints} · 今日胜场 {guildWar.myWinsToday}/
+                            {guildWar.dailyLimit}
+                          </div>
+                          <div className="text-[10.5px] text-[#b8a5bf]">
+                            每胜一场为帮派累计据点积分；个人得贡献{' '}
+                            {guildWar.perWinContribution}、银两 {guildWar.perWinSilver}。
+                          </div>
+                        </div>
+                        <div className="font-bold text-[#ffe678]">据点</div>
+                        <div className="space-y-1.5">
+                          {guildWar.strongholds.map((s) => (
+                            <div
+                              key={s.id}
+                              className="p-2 bg-[#26072d]/90 border border-[#7c5a86]"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <span className="font-bold text-[#ffe678]">{s.name}</span>
+                                  <span className="ml-2 text-[10.5px] text-[#c9b8d0]">
+                                    推荐 {s.recommendedLevel} 级
+                                  </span>
+                                </div>
+                                <span className="text-[10.5px] text-[#c9e7ff] shrink-0">
+                                  每胜 {s.winPoints} 分
+                                </span>
+                              </div>
+                              <div className="mt-1 text-[11px] text-[#e6d0ed]">
+                                当前占领：
+                                {s.occupiedGuildName ? (
+                                  <>
+                                    <span className="text-[#ffe678] font-bold">
+                                      {s.occupiedGuildName}
+                                    </span>
+                                    （{s.occupiedPoints} 分）
+                                  </>
+                                ) : (
+                                  <span className="text-[#9c8aa4]">暂无</span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-[#e6d0ed]">
+                                本帮积分{' '}
+                                <span className="text-[#ffe678] font-bold">{s.myGuildPoints}</span>
+                              </div>
+                              {s.topGuilds.length > 0 && (
+                                <div className="mt-1 text-[10.5px] text-[#b8a5bf]">
+                                  前三：
+                                  {s.topGuilds
+                                    .map((t) => `${t.rank}.${t.guildName} ${t.points}`)
+                                    .join(' · ')}
+                                </div>
+                              )}
+                              <button
+                                type="button"
+                                disabled={busy || guildWar.myWinsToday >= guildWar.dailyLimit}
+                                onClick={() => void startGuildWarChallenge(s.id)}
+                                className="mt-1.5 w-full py-1.5 text-[12px] font-bold bg-[#6e247c] border border-[#e396f0] text-[#ffe6ff] disabled:opacity-50"
+                              >
+                                {guildWar.myWinsToday >= guildWar.dailyLimit
+                                  ? '今日帮战次数已用完'
+                                  : `挑战${s.name}守卫`}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="font-bold text-[#ffe678]">区服帮战排名</div>
+                        {guildWar.rankings.length === 0 ? (
+                          <div className="text-center text-[#d2bad8] py-3">本区暂无帮派上榜。</div>
+                        ) : (
+                          <div className="space-y-1">
+                            {guildWar.rankings.map((r) => (
+                              <div
+                                key={r.guildId}
+                                className={`p-2 border flex items-center justify-between gap-2 ${
+                                  r.guildId === guildWar.guildId
+                                    ? 'bg-[#3a1440] border-[#e396f0]'
+                                    : 'bg-[#26072d]/90 border-[#7c5a86]'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span
+                                    className={`text-[11px] font-bold w-5 shrink-0 ${
+                                      r.rank <= 3 ? 'text-[#ffd85c]' : 'text-[#d8c3de]'
+                                    }`}
+                                  >
+                                    {r.rank}
+                                  </span>
+                                  <span className="font-bold text-[#ffe678] truncate">
+                                    {r.guildName}
+                                  </span>
+                                </div>
+                                <span className="text-[11px] text-[#c9e7ff] shrink-0">
+                                  占领 {r.occupiedCount} 处 · {r.points} 分
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="text-center text-[#d2bad8] py-4">帮战数据加载中...</div>
+                    ))}
+                </>
+              )}
+            </div>
+          )}
+
           {/* FRIENDS PANEL (4.7 江湖好友) */}
           {panel === 'friends' && (() => {
             const handleAddFriend = async () => {
@@ -4076,6 +5071,9 @@ export function SubPanels({
               </div>
             );
           })()}
+
+          {/* CODEX */}
+          {panel === 'codex' && <CodexPanel />}
 
           {/* NOTICE */}
           {panel === 'notice' && (

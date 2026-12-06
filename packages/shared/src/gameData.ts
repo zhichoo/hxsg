@@ -6,6 +6,7 @@ import type {
   ServerRealm,
   SkillDef,
 } from './types.js';
+import { GUILD_WAR_STRONGHOLDS } from './types.js';
 
 export const REALMS: ServerRealm[] = [
   {
@@ -312,6 +313,10 @@ export interface ItemTemplate {
   loyaltyRestore?: number;
   priceSilver: number;
   priceGold?: number;
+  /** 图标素材文件名（如 sg4b_item1.png），可被后台上传的自定义素材覆盖。 */
+  icon?: string;
+  /** 是否在商城上架，缺省视为上架。 */
+  shopAvailable?: boolean;
 }
 
 export const ITEMS: Record<string, ItemTemplate> = {
@@ -1579,6 +1584,26 @@ export const GENERAL_TEMPLATES: Record<string, GeneralTemplate> = {
   },
 };
 
+export interface EnemyStatRange {
+  hp: [number, number];
+  mp: [number, number];
+  atk: [number, number];
+  spd: [number, number];
+}
+
+export interface EnemyDef {
+  name: string;
+  level: number;
+  roleClass: RoleClass;
+  spriteKey: string;
+  hp: number;
+  mp: number;
+  atk: number;
+  spd: number;
+  /** 普通野怪随机属性区间；存在时普通战斗按等级随机生成属性。 */
+  random?: EnemyStatRange;
+}
+
 export interface EnemyGroupDef {
   id: string;
   name: string;
@@ -1587,16 +1612,7 @@ export interface EnemyGroupDef {
   silverReward: number;
   expReward: number;
   capturableTemplateId?: string;
-  enemies: Array<{
-    name: string;
-    level: number;
-    roleClass: RoleClass;
-    spriteKey: string;
-    hp: number;
-    mp: number;
-    atk: number;
-    spd: number;
-  }>;
+  enemies: EnemyDef[];
 }
 
 export const ENEMY_GROUPS: Record<string, EnemyGroupDef> = {
@@ -3320,6 +3336,28 @@ export function buildEscortBanditGroup(level: number): EnemyGroupDef {
       { name: '劫镖山贼', level: lv, roleClass: 'wushi', spriteKey: 'n1', hp: Math.round(hpBase * 0.9), mp: 60, atk: atkBase, spd: spdBase },
       { name: '黑风大当家', level: lv + 1, roleClass: 'wushi', spriteKey: 'r1', hp: Math.round(hpBase * 1.28), mp: 100, atk: Math.round(atkBase * 1.12), spd: spdBase + 3 },
       { name: '山寨狗头军师', level: lv, roleClass: 'wenren', spriteKey: 'n2', hp: Math.round(hpBase * 0.78), mp: 160, atk: Math.round(atkBase * 0.92), spd: spdBase + 5 },
+    ],
+  };
+}
+
+export function buildGuildWarEnemyGroup(strongholdId: string): EnemyGroupDef {
+  const stronghold =
+    GUILD_WAR_STRONGHOLDS.find((s) => s.id === strongholdId) ?? GUILD_WAR_STRONGHOLDS[0];
+  const lv = stronghold.guardLevel;
+  const hpBase = Math.round(60 + lv * 40 + lv * lv * 1.5);
+  const atkBase = Math.round(9 + lv * 6.0 + (lv > 15 ? (lv - 15) * 3.2 : 0));
+  const spdBase = Math.round(11 + lv * 2.3);
+  return {
+    id: `guild_war:${stronghold.id}`,
+    name: `帮战·${stronghold.name}守卫`,
+    mapId: 'xuchang',
+    minLevel: lv,
+    silverReward: Math.round(200 + lv * 30),
+    expReward: Math.round(240 + lv * 90),
+    enemies: [
+      { name: `${stronghold.name}·先锋校尉`, level: lv, roleClass: 'wushi', spriteKey: 'n1', hp: Math.round(hpBase * 0.9), mp: 80, atk: Math.round(atkBase * 0.95), spd: spdBase + 2 },
+      { name: `${stronghold.name}·守护神兽`, level: lv + 1, roleClass: 'yiren', spriteKey: 'r3', hp: Math.round(hpBase * 1.45), mp: 220, atk: Math.round(atkBase * 1.12), spd: spdBase + 5 },
+      { name: `${stronghold.name}·随军谋士`, level: lv, roleClass: 'wenren', spriteKey: 'n2', hp: Math.round(hpBase * 0.82), mp: 200, atk: Math.round(atkBase * 0.92), spd: spdBase + 7 },
     ],
   };
 }

@@ -1,8 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-const dataDir = process.env.HXSG_DATA_DIR || path.resolve(process.cwd(), '../../data');
+// Resolve data dir relative to this module file, not process.cwd().
+// apps/server/src/db.ts -> <repo>/data
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '../../..');
+const dataDir = process.env.HXSG_DATA_DIR || path.join(repoRoot, 'data');
 fs.mkdirSync(dataDir, { recursive: true });
 
 const defaultDbFile =
@@ -273,6 +278,116 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_friends_char ON friends(character_id);
+
+  CREATE TABLE IF NOT EXISTS guilds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    realm_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    notice TEXT NOT NULL DEFAULT '',
+    funds INTEGER NOT NULL DEFAULT 0,
+    leader_character_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(realm_id, name)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_guilds_realm ON guilds(realm_id);
+
+  CREATE TABLE IF NOT EXISTS guild_members (
+    character_id INTEGER PRIMARY KEY,
+    guild_id INTEGER NOT NULL,
+    rank TEXT NOT NULL DEFAULT 'member',
+    contribution INTEGER NOT NULL DEFAULT 0,
+    joined_at INTEGER NOT NULL,
+    FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE,
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_guild_members_guild ON guild_members(guild_id);
+
+  CREATE TABLE IF NOT EXISTS guild_applications (
+    guild_id INTEGER NOT NULL,
+    character_id INTEGER NOT NULL,
+    message TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, character_id),
+    FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE,
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_guild_apps_guild ON guild_applications(guild_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS guild_items (
+    guild_id INTEGER NOT NULL,
+    item_id TEXT NOT NULL,
+    quantity INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, item_id),
+    FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS guild_task_progress (
+    character_id INTEGER NOT NULL,
+    task_date TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    progress INTEGER NOT NULL DEFAULT 0,
+    claimed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (character_id, task_date, task_id),
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS guild_war_scores (
+    guild_id INTEGER NOT NULL,
+    week_key TEXT NOT NULL,
+    points INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, week_key),
+    FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS guild_war_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    character_id INTEGER NOT NULL,
+    week_key TEXT NOT NULL,
+    day_key TEXT NOT NULL,
+    points INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE,
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_guild_war_records_char ON guild_war_records(character_id, day_key);
+  CREATE INDEX IF NOT EXISTS idx_guild_war_scores_week ON guild_war_scores(week_key, points DESC);
+
+  CREATE TABLE IF NOT EXISTS guild_war_stronghold_scores (
+    week_key TEXT NOT NULL,
+    stronghold_id TEXT NOT NULL,
+    guild_id INTEGER NOT NULL,
+    points INTEGER NOT NULL DEFAULT 0,
+    first_reached_at INTEGER NOT NULL,
+    PRIMARY KEY (week_key, stronghold_id, guild_id),
+    FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_guild_war_stronghold_week
+    ON guild_war_stronghold_scores(week_key, stronghold_id, points DESC);
+
+  CREATE TABLE IF NOT EXISTS guild_war_settlements (
+    week_key TEXT NOT NULL,
+    guild_id INTEGER NOT NULL,
+    character_id INTEGER NOT NULL,
+    rank INTEGER NOT NULL DEFAULT 0,
+    occupied_count INTEGER NOT NULL DEFAULT 0,
+    total_points INTEGER NOT NULL DEFAULT 0,
+    reward_funds INTEGER NOT NULL DEFAULT 0,
+    reward_contribution INTEGER NOT NULL DEFAULT 0,
+    reward_silver INTEGER NOT NULL DEFAULT 0,
+    reward_gold INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (week_key, guild_id, character_id),
+    FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_guild_war_settlements_char
+    ON guild_war_settlements(week_key, character_id);
 `);
 
 // Safe online schema migration for existing DBs created in Phase 1
@@ -401,9 +516,14 @@ const existingChatCols = new Set(
 const newChatCols: Array<[string, string]> = [
   ['recipient_id', 'INTEGER DEFAULT NULL'],
   ['recipient_name', 'TEXT DEFAULT NULL'],
+  ['guild_id', 'INTEGER DEFAULT NULL'],
 ];
 for (const [col, def] of newChatCols) {
   if (!existingChatCols.has(col)) {
     db.exec(`ALTER TABLE chat_messages ADD COLUMN ${col} ${def}`);
   }
 }
+
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_chat_guild ON chat_messages(guild_id, created_at DESC);
+`);

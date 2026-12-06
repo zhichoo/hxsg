@@ -1,5 +1,5 @@
 import { ROLE_CLASS_META } from './gameData.js';
-import type { RoleClass } from './types.js';
+import type { GeneralResistances, RoleClass } from './types.js';
 
 export const SKILL_TIER_THRESHOLDS = [0, 200, 700, 1800, 4000, 10000];
 
@@ -89,6 +89,47 @@ export function calcDamage(
     damage: Math.max(1, Math.round(dmg)),
     crit,
   };
+}
+
+/** 防御减伤：按等级动态缩放，上限 35%。 */
+export function calcDefenseMitigation(def: number, level: number): number {
+  const d = Math.max(0, def);
+  const scale = 300 + Math.max(1, level) * 20;
+  return Math.min(0.35, d / (d + scale));
+}
+
+/** 副将防御：随成长、等级、转生与默契成长。 */
+export function calcGeneralDefense(
+  roleClass: RoleClass,
+  level: number,
+  growth: number,
+  rebirth = 0,
+  statPct = 0,
+): number {
+  const meta = ROLE_CLASS_META[roleClass];
+  const lv = Math.max(1, level);
+  const lateLv = Math.max(0, lv - 20);
+  const tierScale = Math.max(0.2, (growth - 0.92) * 2.5);
+  const defGain = roleClass === 'wushi' ? 2.6 : 2.0;
+  const base = meta.baseDef * 0.8 + (lv - 1) * defGain * growth + lateLv * 3.2 * tierScale;
+  return Math.max(
+    0,
+    Math.round(
+      base * (1 + Math.max(0, rebirth) * 0.15) * (1 + Math.max(0, statPct) / 100),
+    ),
+  );
+}
+
+/** 副将五项抗性：物理/法术成长较慢，乱/封/围成长较快，统一封顶 75%。 */
+export function calcGeneralResistances(
+  rebirth: number,
+  intimacyResistBonus: number,
+): GeneralResistances {
+  const r = Math.max(0, rebirth);
+  const bonus = Math.max(0, intimacyResistBonus);
+  const phys = Math.min(75, 5 + r * 6 + bonus);
+  const control = Math.min(75, 10 + r * 8 + bonus);
+  return { phys, chaos: control, seal: control, trap: control, magic: phys };
 }
 
 export function calcControlChance(

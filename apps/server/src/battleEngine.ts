@@ -1,10 +1,13 @@
 import crypto from 'node:crypto';
+import { getRewardMultipliers } from './admin/config.js';
 import {
   buildEscortBanditGroup,
+  buildGuildWarEnemyGroup,
   buildTowerEnemyGroup,
   buildWorldBossEnemyGroup,
   calcControlChance,
   calcDamage,
+  calcDefenseMitigation,
   ENEMY_GROUPS,
   GENERAL_SKILL_BOOKS,
   getSkillMaxTargets,
@@ -24,6 +27,8 @@ import {
   type EnemyGroupDef,
   type GeneralView,
 } from '@hxsg/shared';
+import { rollEnemyStats } from './enemyStats.js';
+import { recordGuildTaskProgress, recordGuildWarVictory } from './guild.js';
 import {
   addActiveGeneralsIntimacy,
   addItem,
@@ -50,6 +55,9 @@ function resolveEnemyGroup(enemyGroupId: string, characterLevel = 10): EnemyGrou
   }
   if (enemyGroupId === 'escort_bandit') {
     return buildEscortBanditGroup(characterLevel);
+  }
+  if (enemyGroupId.startsWith('guild_war:')) {
+    return buildGuildWarEnemyGroup(enemyGroupId.slice('guild_war:'.length));
   }
   if (enemyGroupId.startsWith('world_boss:')) {
     const bossId = enemyGroupId.slice('world_boss:'.length);
@@ -115,13 +123,16 @@ function applyIncomingDamage(
   rawDamage: number,
   loyaltyPenaltyIds: Set<number>,
 ): { actualDamage: number } {
-  const scaled = hasStatus(target, 'def_down') ? Math.round(rawDamage * 1.28) : rawDamage;
-  target.hp = Math.max(0, target.hp - scaled);
+  const mitigation = calcDefenseMitigation(target.def ?? 0, target.level);
+  let scaled = rawDamage * (1 - mitigation);
+  if (hasStatus(target, 'def_down')) scaled *= 1.28;
+  const actualDamage = Math.max(1, Math.round(scaled));
+  target.hp = Math.max(0, target.hp - actualDamage);
   if (target.hp === 0) {
     target.alive = false;
     if (target.side === 'player' && target.generalId) loyaltyPenaltyIds.add(target.generalId);
   }
-  return { actualDamage: scaled };
+  return { actualDamage };
 }
 
 function buildPlayerGeneralUnit(g: GeneralView, position: number): BattleUnit {
@@ -144,17 +155,12 @@ function buildPlayerGeneralUnit(g: GeneralView, position: number): BattleUnit {
     maxMp: g.maxMp,
     atk: g.atk,
     spd: g.spd,
+    def: g.def,
     alive: true,
     defending: false,
     position,
     statuses: [],
-    resist: {
-      phys: Math.min(75, 5 + g.rebirth * 6 + g.intimacyResistBonus),
-      chaos: Math.min(75, 10 + g.rebirth * 8 + g.intimacyResistBonus),
-      seal: Math.min(75, 10 + g.rebirth * 8 + g.intimacyResistBonus),
-      trap: Math.min(75, 10 + g.rebirth * 8 + g.intimacyResistBonus),
-      magic: Math.min(75, 5 + g.rebirth * 6 + g.intimacyResistBonus),
-    },
+    resist: g.resist,
   };
 }
 
@@ -170,7 +176,21 @@ export function getActiveBattle(characterId: number): BattleState | null {
   return activeBattles.get(characterId) ?? null;
 }
 
-export function startBattle(characterId: number, enemyGroupId: string): BattleState {
+/** 天玄塔、帮战、世界 BOSS、运镖必须从各自活动入口发起，禁止走通用开战接口绕过门槛。 */
+export function isRestrictedBattleGroup(enemyGroupId: string): boolean {
+  return (
+    enemyGroupId.startsWith('tower_') ||
+    enemyGroupId.startsWith('guild_war:') ||
+    enemyGroupId.startsWith('world_boss:') ||
+    enemyGroupId === 'escort_bandit'
+  );
+}
+
+export function startBattle(
+  characterId: number,
+  enemyGroupId: string,
+  options: { randomize?: boolean } = {},
+): BattleState {
   const ch = getCharacterById(characterId);
   if (!ch) throw new Error('角色不存在');
   const group = resolveEnemyGroup(enemyGroupId, ch.level);
@@ -180,6 +200,7 @@ export function startBattle(characterId: number, enemyGroupId: string): BattleSt
   const isTower = enemyGroupId.startsWith('tower_');
   const isEscort = enemyGroupId === 'escort_bandit';
   const isWorldBoss = enemyGroupId.startsWith('world_boss:');
+  const isGuildWar = enemyGroupId.startsWith('guild_war:');
   const map = MAPS[ch.mapId] ?? MAPS.xuchang_jiao;
   const meta = ROLE_CLASS_META[ch.roleClass];
   const playerSprite = ch.gender === 'female' ? meta.femaleSprite : meta.maleSprite;
@@ -199,6 +220,7 @@ export function startBattle(characterId: number, enemyGroupId: string): BattleSt
       maxMp: ch.maxMp,
       atk: ch.atk,
       spd: ch.spd,
+      def: ch.def,
       alive: true,
       defending: false,
       position: 0,
@@ -220,7 +242,15 @@ export function startBattle(characterId: number, enemyGroupId: string): BattleSt
     units.push(buildPlayerGeneralUnit(g, idx + 1));
   });
 
+  // 野怪防御：普通野怪较低，塔层/帮战/押镖略高，BOSS 与世界 BOSS 最高，进入减伤公式
+  const enemyDefScale =
+    isWorldBoss || enemyGroupId.startsWith('boss_') ? 3.6 : isTower || isGuildWar || isEscort ? 3.0 : 2.0;
+
   group.enemies.forEach((e, idx) => {
+    const stats =
+      options.randomize && !isTower && !isEscort && !isWorldBoss
+        ? rollEnemyStats(e, e.level)
+        : { hp: e.hp, mp: e.mp, atk: e.atk, spd: e.spd };
     units.push({
       uid: `e_${idx}`,
       side: 'enemy',
@@ -229,12 +259,13 @@ export function startBattle(characterId: number, enemyGroupId: string): BattleSt
       level: e.level,
       roleClass: e.roleClass,
       spriteKey: e.spriteKey,
-      hp: e.hp,
-      maxHp: e.hp,
-      mp: e.mp,
-      maxMp: e.mp,
-      atk: e.atk,
-      spd: e.spd,
+      hp: stats.hp,
+      maxHp: stats.hp,
+      mp: stats.mp,
+      maxMp: stats.mp,
+      atk: stats.atk,
+      spd: stats.spd,
+      def: Math.round(8 + e.level * enemyDefScale),
       alive: true,
       defending: false,
       position: idx,
@@ -254,7 +285,7 @@ export function startBattle(characterId: number, enemyGroupId: string): BattleSt
     characterId,
     enemyGroupId,
     mapId: map.id,
-    mapName: isTower ? '天玄塔' : isEscort ? '运镖官道' : isWorldBoss ? '整点星宿降临地' : map.name,
+    mapName: isTower ? '天玄塔' : isEscort ? '运镖官道' : isWorldBoss ? '整点星宿降临地' : isGuildWar ? '帮战演武场' : map.name,
     battleBg: isTower ? 'f_bg7' : isWorldBoss ? 'f_bg20' : map.battleBg,
     enemyGroupName: group.name,
     round: 1,
@@ -296,6 +327,7 @@ export function startArenaBattle(characterId: number, targetCharacterId: number)
       maxMp: ch.maxMp,
       atk: ch.atk,
       spd: ch.spd,
+      def: ch.def,
       alive: true,
       defending: false,
       position: 0,
@@ -332,6 +364,7 @@ export function startArenaBattle(characterId: number, targetCharacterId: number)
     maxMp: target.maxMp,
     atk: target.atk,
     spd: target.spd,
+    def: target.def,
     alive: true,
     defending: false,
     position: 0,
@@ -366,17 +399,12 @@ export function startArenaBattle(characterId: number, targetCharacterId: number)
         maxMp: g.maxMp,
         atk: g.atk,
         spd: g.spd,
+        def: g.def,
         alive: true,
         defending: false,
         position: idx + 1,
         statuses: [],
-        resist: {
-          phys: Math.min(75, 5 + g.rebirth * 6 + g.intimacyResistBonus),
-          chaos: Math.min(75, 10 + g.rebirth * 8 + g.intimacyResistBonus),
-          seal: Math.min(75, 10 + g.rebirth * 8 + g.intimacyResistBonus),
-          trap: Math.min(75, 10 + g.rebirth * 8 + g.intimacyResistBonus),
-          magic: Math.min(75, 5 + g.rebirth * 6 + g.intimacyResistBonus),
-        },
+        resist: g.resist,
       });
     });
 
@@ -1502,7 +1530,9 @@ export function performBattleAction(
 
       if (useControl) {
         actor.mp -= 20;
-        const kind: ControlKind = Math.random() < 0.5 ? 'chaos' : 'seal';
+        // 乱 40% / 封 30% / 围 30%，让玩家的抗围在 PvE 中真正生效
+        const roll = Math.random();
+        const kind: ControlKind = roll < 0.4 ? 'chaos' : roll < 0.7 ? 'seal' : 'trap';
         const ctrlTargets = isStrong && alivePlayers.length >= 2 ? alivePlayers.slice(0, 2) : [target];
         const targetResults = ctrlTargets.map((t) => {
           const resPct = Math.max(0, (t.resist?.[kind] ?? 0) - Math.round(resPen * 0.35));
@@ -1521,7 +1551,7 @@ export function performBattleAction(
           actorUid: actor.uid,
           actorName: actor.name,
           action: 'skill',
-          skillName: kind === 'chaos' ? '妖言惑众' : '定身咒',
+          skillName: kind === 'chaos' ? '妖言惑众' : kind === 'seal' ? '定身咒' : '画地为牢',
           effect: kind,
           targets: targetResults,
           message:
@@ -1668,8 +1698,13 @@ export function performBattleAction(
     } else {
       const isPracticeWorldBoss =
         battle.enemyGroupId.startsWith('world_boss:') && ch.daily.worldBoss.claimedToday;
-      const exp = isPracticeWorldBoss ? 0 : (group?.expReward ?? 60);
-      const silver = isPracticeWorldBoss ? 0 : (group?.silverReward ?? 60);
+      const rewardMult = getRewardMultipliers();
+      const exp = isPracticeWorldBoss
+        ? 0
+        : Math.round((group?.expReward ?? 60) * rewardMult.exp);
+      const silver = isPracticeWorldBoss
+        ? 0
+        : Math.round((group?.silverReward ?? 60) * rewardMult.silver);
       const dropRoll = Math.random();
       let droppedItem: { itemId: string; name: string; quantity: number } | undefined;
       if (isPracticeWorldBoss) {
@@ -1683,17 +1718,20 @@ export function performBattleAction(
         const matId = Math.random() < 0.55 ? 'xuantie' : 'jinglianshi';
         addItem(characterId, matId, 1);
         droppedItem = { itemId: matId, name: ITEMS[matId].name, quantity: 1 };
-      } else if (dropRoll < 0.48) {
-        const dropId =
-          dropRoll < 0.12
-            ? 'baotu'
-            : dropRoll < 0.24
-              ? 'xuantie'
-              : dropRoll < 0.36
-                ? 'jinchuang'
-                : 'ningshen';
-        addItem(characterId, dropId, 1);
-        droppedItem = { itemId: dropId, name: ITEMS[dropId].name, quantity: 1 };
+      } else {
+        const dropChance = Math.min(1, 0.48 * rewardMult.drop);
+        if (dropRoll < dropChance) {
+          const dropId =
+            dropRoll < Math.min(1, 0.12 * rewardMult.drop)
+              ? 'baotu'
+              : dropRoll < Math.min(1, 0.24 * rewardMult.drop)
+                ? 'xuantie'
+                : dropRoll < Math.min(1, 0.36 * rewardMult.drop)
+                  ? 'jinchuang'
+                  : 'ningshen';
+          addItem(characterId, dropId, 1);
+          droppedItem = { itemId: dropId, name: ITEMS[dropId].name, quantity: 1 };
+        }
       }
 
       // Classic equipment / mount drop roll (higher drop rate on bosses)
@@ -1754,6 +1792,12 @@ export function performBattleAction(
 
       addActiveGeneralsIntimacy(characterId, 2);
       const questUpdates = recordQuestBattleVictory(characterId, battle.enemyGroupId);
+      recordGuildTaskProgress(characterId, 'guild_win', 1);
+      if (battle.enemyGroupId.startsWith('guild_war:')) {
+        const strongholdId = battle.enemyGroupId.slice('guild_war:'.length);
+        const guildWar = recordGuildWarVictory(characterId, strongholdId);
+        if (guildWar.message) questUpdates.push(guildWar.message);
+      }
       if (battle.enemyGroupId.startsWith('tower_')) {
         const floor = Number(battle.enemyGroupId.slice(6));
         const towerMsg = recordTowerClear(characterId, floor);

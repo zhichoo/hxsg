@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { db } from './db.js';
+import './admin/schema.js';
 
 const SECRET = process.env.HXSG_SECRET || 'hxsg-classic-friends-server-secret-change-me';
 
@@ -69,8 +70,10 @@ export function registerAccount(usernameRaw: string, password: string) {
   const isGm = countRow.cnt === 0 ? 1 : 0; // First account is auto-GM for friend server admin
   const pwHash = hashPassword(password);
   const info = db
-    .prepare('INSERT INTO accounts (username, password_hash, is_gm, created_at) VALUES (?, ?, ?, ?)')
-    .run(username, pwHash, isGm, Date.now());
+    .prepare(
+      'INSERT INTO accounts (username, password_hash, is_gm, gm_role, created_at) VALUES (?, ?, ?, ?, ?)',
+    )
+    .run(username, pwHash, isGm, isGm ? 'super_admin' : null, Date.now());
   const accountId = Number(info.lastInsertRowid);
   return {
     accountId,
@@ -83,12 +86,24 @@ export function registerAccount(usernameRaw: string, password: string) {
 export function loginAccount(usernameRaw: string, password: string) {
   const username = usernameRaw.trim();
   const row = db
-    .prepare('SELECT id, username, password_hash, is_gm FROM accounts WHERE username = ?')
+    .prepare(
+      'SELECT id, username, password_hash, is_gm, status, banned_until FROM accounts WHERE username = ?',
+    )
     .get(username) as
-    | { id: number; username: string; password_hash: string; is_gm: number }
+    | {
+        id: number;
+        username: string;
+        password_hash: string;
+        is_gm: number;
+        status: string;
+        banned_until: number | null;
+      }
     | undefined;
   if (!row || !verifyPassword(password, row.password_hash)) {
     throw new Error('账号或密码错误');
+  }
+  if (row.status === 'banned' && (row.banned_until === null || row.banned_until > Date.now())) {
+    throw new Error('账号已被封禁，无法登录');
   }
   return {
     accountId: row.id,

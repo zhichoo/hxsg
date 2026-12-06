@@ -81,6 +81,23 @@ export interface CharacterResistances {
   magic: number; // 抗法术 %
 }
 
+/** 副将抗性（无自由抗性点）。 */
+export interface GeneralResistances {
+  phys: number;
+  chaos: number;
+  seal: number;
+  trap: number;
+  magic: number;
+}
+
+/** 主角单项抗性拆解。 */
+export interface ResistBreakdownView {
+  allocated: number;
+  equipment: number;
+  final: number;
+  cap: number;
+}
+
 export interface SkillProgressView {
   skillId: string;
   name: string;
@@ -359,6 +376,247 @@ export interface MarketListingView {
   createdAt: number;
 }
 
+export type GuildRank = 'leader' | 'vice' | 'member';
+
+export const GUILD_CREATE_LEVEL = 10;
+export const GUILD_CREATE_SILVER = 10000;
+export const GUILD_MEMBER_LIMIT = 30;
+export const GUILD_NAME_MAX = 12;
+
+/** 帮战每日可挑战（获胜计分）次数。 */
+export const GUILD_WAR_DAILY_LIMIT = 3;
+/** 帮战获胜个人获得的帮派贡献。 */
+export const GUILD_WAR_CONTRIBUTION = 10;
+/** 帮战获胜个人获得的银两。 */
+export const GUILD_WAR_SILVER = 500;
+/** 捐献每获得 1 点帮派贡献所需银两（捐献贡献低于仓库兑换成本）。 */
+export const GUILD_DONATE_SILVER_PER_CONTRIBUTION = 10;
+
+/** 帮战据点定义。 */
+export interface GuildWarStrongholdDef {
+  id: string;
+  name: string;
+  desc: string;
+  /** 推荐等级，同时作为守卫固定等级。 */
+  recommendedLevel: number;
+  /** 在该据点每获胜一场为帮派累计的积分。 */
+  winPoints: number;
+  /** 守卫固定等级。 */
+  guardLevel: number;
+}
+
+/** 帮战据点（固定难度，梯度拉开）。 */
+export const GUILD_WAR_STRONGHOLDS: GuildWarStrongholdDef[] = [
+  {
+    id: 'hulaoguan',
+    name: '虎牢关',
+    desc: '雄关险隘，适合初入帮战的同门练手。',
+    recommendedLevel: 15,
+    winPoints: 10,
+    guardLevel: 15,
+  },
+  {
+    id: 'guandu',
+    name: '官渡',
+    desc: '中原粮道，兵家必争之地。',
+    recommendedLevel: 30,
+    winPoints: 20,
+    guardLevel: 30,
+  },
+  {
+    id: 'yiling',
+    name: '夷陵',
+    desc: '连营七百里，唯有强者方能立足。',
+    recommendedLevel: 45,
+    winPoints: 30,
+    guardLevel: 45,
+  },
+];
+
+/** 帮战周结算名次奖励（帮派资金 / 成员贡献 / 成员银两 / 成员元宝）。 */
+export const GUILD_WAR_RANK_REWARDS: Array<{
+  rank: number;
+  funds: number;
+  contribution: number;
+  silver: number;
+  gold: number;
+}> = [
+  { rank: 1, funds: 20000, contribution: 150, silver: 3000, gold: 300 },
+  { rank: 2, funds: 12000, contribution: 100, silver: 2000, gold: 200 },
+  { rank: 3, funds: 8000, contribution: 60, silver: 1200, gold: 100 },
+];
+
+/** 帮战周结算参与奖（本周至少获胜 1 场）。 */
+export const GUILD_WAR_PARTICIPATION_REWARD = {
+  funds: 2000,
+  contribution: 20,
+  silver: 500,
+  gold: 50,
+};
+
+export interface GuildTaskDef {
+  id: string;
+  title: string;
+  desc: string;
+  target: number;
+  rewardContribution: number;
+  rewardSilver: number;
+}
+
+/** 每日帮派任务定义（每日 00:00 重置）。 */
+export const GUILD_TASKS: GuildTaskDef[] = [
+  {
+    id: 'guild_donate',
+    title: '慷慨解囊',
+    desc: '向帮派捐献 1000 银两',
+    target: 1000,
+    rewardContribution: 50,
+    rewardSilver: 500,
+  },
+  {
+    id: 'guild_deposit',
+    title: '充实府库',
+    desc: '向帮派仓库存入 5 件物品（取回会扣回进度）',
+    target: 5,
+    rewardContribution: 30,
+    rewardSilver: 300,
+  },
+  {
+    id: 'guild_win',
+    title: '并肩作战',
+    desc: '战斗胜利 5 场',
+    target: 5,
+    rewardContribution: 40,
+    rewardSilver: 400,
+  },
+  {
+    id: 'guild_war',
+    title: '帮战先锋',
+    desc: '参与帮战并获胜 1 次',
+    target: 1,
+    rewardContribution: 60,
+    rewardSilver: 800,
+  },
+];
+
+export interface GuildMemberView {
+  characterId: number;
+  name: string;
+  level: number;
+  roleClass: RoleClass;
+  rank: GuildRank;
+  contribution: number;
+  online: boolean;
+  joinedAt: number;
+}
+
+export interface GuildApplicationView {
+  characterId: number;
+  name: string;
+  level: number;
+  roleClass: RoleClass;
+  message: string;
+  createdAt: number;
+}
+
+export interface GuildSummaryView {
+  id: number;
+  name: string;
+  leaderName: string;
+  memberCount: number;
+  funds: number;
+  notice: string;
+  createdAt: number;
+  applying: boolean;
+}
+
+export interface GuildTaskView extends GuildTaskDef {
+  progress: number;
+  claimed: boolean;
+}
+
+export interface GuildWarehouseItemView {
+  itemId: string;
+  name: string;
+  desc: string;
+  quantity: number;
+  /** 普通成员每兑换 1 件所需的帮派贡献。 */
+  contributionCost: number;
+}
+
+export interface GuildWarStrongholdRankView {
+  guildId: number;
+  guildName: string;
+  points: number;
+  rank: number;
+}
+
+export interface GuildWarStrongholdView extends GuildWarStrongholdDef {
+  occupiedGuildId: number | null;
+  occupiedGuildName: string | null;
+  occupiedPoints: number;
+  /** 本帮在该据点的积分。 */
+  myGuildPoints: number;
+  topGuilds: GuildWarStrongholdRankView[];
+}
+
+export interface GuildWarRankView {
+  guildId: number;
+  guildName: string;
+  points: number;
+  occupiedCount: number;
+  rank: number;
+}
+
+export interface GuildWarSettlementView {
+  weekKey: string;
+  rank: number;
+  occupiedCount: number;
+  totalPoints: number;
+  rewardFunds: number;
+  rewardContribution: number;
+  rewardSilver: number;
+  rewardGold: number;
+  /** 是否仅获得参与奖。 */
+  participation: boolean;
+}
+
+export interface GuildWarStateView {
+  weekKey: string;
+  weekEndsAt: number;
+  guildId: number | null;
+  guildName: string | null;
+  guildPoints: number;
+  guildRank: number | null;
+  occupiedCount: number;
+  myPoints: number;
+  myWinsToday: number;
+  dailyLimit: number;
+  perWinContribution: number;
+  perWinSilver: number;
+  strongholds: GuildWarStrongholdView[];
+  rankings: GuildWarRankView[];
+  lastWeekSettlement: GuildWarSettlementView | null;
+}
+
+export interface GuildView {
+  id: number;
+  name: string;
+  notice: string;
+  funds: number;
+  leaderCharacterId: number;
+  leaderName: string;
+  memberCount: number;
+  memberLimit: number;
+  myRank: GuildRank;
+  myContribution: number;
+  createdAt: number;
+  members: GuildMemberView[];
+  applications: GuildApplicationView[];
+  warehouse: GuildWarehouseItemView[];
+  tasks: GuildTaskView[];
+}
+
 export interface CharacterView {
   id: number;
   accountId: number;
@@ -385,6 +643,13 @@ export interface CharacterView {
   isGm: boolean;
   alloc: CharacterAllocations;
   resist: CharacterResistances;
+  resistBreakdown: {
+    phys: ResistBreakdownView;
+    chaos: ResistBreakdownView;
+    seal: ResistBreakdownView;
+    trap: ResistBreakdownView;
+    magic: ResistBreakdownView;
+  };
   equipBonus: EquipmentBonusSummary;
   equipment: EquipmentView[];
   setBonuses: string[];
@@ -397,6 +662,9 @@ export interface CharacterView {
   daily: DailyStateView;
   unreadMailCount: number;
   friendsCount: number;
+  guildId: number | null;
+  guildName: string | null;
+  guildRank: GuildRank | null;
 }
 
 export interface GeneralView {
@@ -415,6 +683,7 @@ export interface GeneralView {
   maxMp: number;
   atk: number;
   spd: number;
+  def: number;
   baseHp: number;
   baseMp: number;
   baseAtk: number;
@@ -430,6 +699,7 @@ export interface GeneralView {
   intimacyTitle: string;
   intimacyStatPct: number;
   intimacyResistBonus: number;
+  resist: GeneralResistances;
   loyalty: number;
   slot: number | null; // 0, 1, 2 for active battle slots; null for bench
 }
@@ -453,6 +723,8 @@ export interface MapNpc {
   name: string;
   action: 'talk' | 'battle' | 'facility';
   dialogue?: string;
+  /** 形象素材编号（不含 .png），对应素材库里 NPC 素材的 key。 */
+  avatar?: string;
   enemyGroupId?: string;
   facilityId?: string;
   levelReq?: number;
@@ -464,6 +736,11 @@ export interface MapFacility {
   desc: string;
   icon: string;
   kind: 'inn' | 'pharmacy' | 'blacksmith' | 'tavern' | 'tower' | 'casino' | 'bank' | 'market' | 'arena' | 'daily';
+}
+
+export interface MapEncounter {
+  groupId: string;
+  level: number;
 }
 
 export interface MapNode {
@@ -478,6 +755,7 @@ export interface MapNode {
   neighbors: string[];
   npcs: MapNpc[];
   facilities: MapFacility[];
+  encounters?: MapEncounter[];
 }
 
 export interface SkillDef {
@@ -526,6 +804,7 @@ export interface BattleUnit {
   mp: number;
   maxMp: number;
   atk: number;
+  def?: number;
   spd: number;
   alive: boolean;
   defending: boolean;

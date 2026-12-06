@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ITEMS,
+  ROLE_CLASS_META,
   SKILLS,
   type BattleActionLog,
   type BattleState,
@@ -296,6 +298,7 @@ export function BattleStage({
   const sizeRef = useRef({ w: 380, h: 300, dpr: 2 });
 
   const [selectedTargetUid, setSelectedTargetUid] = useState<string | undefined>(undefined);
+  const [showEnemyPanel, setShowEnemyPanel] = useState(false);
   const [subMenu, setSubMenu] = useState<'none' | 'skill' | 'item'>('none');
   const [pendingItemId, setPendingItemId] = useState<string | null>(null);
   const [autoBattle, setAutoBattle] = useState<boolean>(() => getSavedBattlePrefs().autoBattle);
@@ -376,6 +379,10 @@ export function BattleStage({
   const aliveAllies = useMemo(
     () => battle.units.filter((u) => u.side === 'player' && u.alive).sort((a, b) => a.position - b.position),
     [battle.units],
+  );
+  const selectedTarget = useMemo(
+    () => aliveEnemies.find((u) => u.uid === selectedTargetUid) ?? aliveEnemies[0],
+    [aliveEnemies, selectedTargetUid],
   );
   const deadAlliedGenerals = useMemo(
     () => battle.units.filter((u) => u.side === 'player' && !u.isMainRole && !u.alive),
@@ -696,6 +703,8 @@ export function BattleStage({
           generalCommands: generalCmds.length > 0 ? generalCmds : undefined,
         });
       } catch (err) {
+        // 持续失败时停止自动战斗，避免 240ms 无限重试造成请求风暴
+        setAutoBattle(false);
         onNotify(err instanceof Error ? err.message : '指令执行失败');
       } finally {
         setBusy(false);
@@ -834,15 +843,13 @@ export function BattleStage({
 
   const toggleAutoGenerals = useCallback(() => {
     touchedPrefsRef.current.autoGenerals = true;
-    setAutoGenerals((prev) => {
-      const next = !prev;
-      setSavedBattlePrefs({ autoGenerals: next });
-      if (next && queuedHeroCmd && battle.status === 'ongoing' && !busy) {
-        void submitRound(queuedHeroCmd, queuedGeneralCmds);
-      }
-      return next;
-    });
-  }, [queuedHeroCmd, queuedGeneralCmds, battle.status, busy, submitRound]);
+    const next = !autoGenerals;
+    setAutoGenerals(next);
+    setSavedBattlePrefs({ autoGenerals: next });
+    if (next && queuedHeroCmd && battle.status === 'ongoing' && !busy) {
+      void submitRound(queuedHeroCmd, queuedGeneralCmds);
+    }
+  }, [autoGenerals, queuedHeroCmd, queuedGeneralCmds, battle.status, busy, submitRound]);
 
   const repeatLastRound = useCallback(() => {
     if (!lastRoundCmd || busy || battle.status !== 'ongoing') return;
@@ -1281,15 +1288,6 @@ export function BattleStage({
         ctx.fillStyle = '#1d65f0';
         ctx.fillRect(bx, by + 5, Math.round(barW * Math.max(0, u.mp / Math.max(1, u.maxMp))), 4);
 
-        // Nameplate
-        ctx.font = 'bold 11.5px "PingFang SC", "Microsoft YaHei", sans-serif';
-        ctx.textAlign = 'center';
-        const textW = ctx.measureText(u.name).width;
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.68)';
-        ctx.fillRect(Math.round(ux - textW / 2 - 4), uy + 4, Math.round(textW + 8), 16);
-        ctx.fillStyle = u.side === 'player' ? '#fff394' : '#ffffff';
-        ctx.fillText(u.name, ux, uy + 16);
-
         // Official pixel status glyphs from f_stat.png (封/围/攻/乱/毒/速) above HP bar
         if (u.statuses && u.statuses.length > 0) {
           const statImg = getImg('f_stat.png');
@@ -1628,10 +1626,19 @@ export function BattleStage({
         closest = u;
       }
     }
-    if (closest) setSelectedTargetUid(closest.uid);
+    if (!closest) return;
+    // 再次点击当前目标：切换属性窗口显示/隐藏
+    if (closest.uid === selectedTarget?.uid) {
+      setShowEnemyPanel((v) => !v);
+      return;
+    }
+    setSelectedTargetUid(closest.uid);
   };
 
   const pendingItem = pendingItemId ? consumables.find((c) => c.itemId === pendingItemId) : null;
+  const targetIndex = selectedTarget
+    ? aliveEnemies.findIndex((u) => u.uid === selectedTarget.uid) + 1
+    : 0;
 
   return (
     <div className="flex-1 flex flex-col bg-[#1e2628] overflow-hidden">
@@ -1663,6 +1670,90 @@ export function BattleStage({
             onClick={handleCanvasClick}
             className="w-full h-full block cursor-crosshair"
           />
+
+          {/* Floating Enemy Attribute Panel */}
+          {showEnemyPanel && battle.status === 'ongoing' && selectedTarget && (
+            <div className="absolute left-1.5 top-1.5 z-20 w-[170px] origin-top-left scale-[0.8] border-2 border-[#e2b94e] bg-gradient-to-b from-[#3a1240] via-[#2b0d33] to-[#220a28] shadow-[0_3px_10px_rgba(0,0,0,0.65)]">
+              <div className="flex items-center gap-1 px-1.5 py-1 bg-[#4a1240]/95 border-b border-[#a97e2a]">
+                <AssetImg
+                  path={`${selectedTarget.spriteKey}_h.png`}
+                  alt=""
+                  className="w-7 h-7 shrink-0 object-contain pixelated bg-black/45 border border-[#c79a3c]"
+                />
+                <div className="min-w-0 flex-1 leading-tight">
+                  <div className="text-[11px] font-bold text-[#ffd873] truncate">
+                    {selectedTarget.name}
+                  </div>
+                  <div className="text-[8.5px] text-[#c9b6d2] truncate">
+                    Lv.{selectedTarget.level} ·{' '}
+                    {ROLE_CLASS_META[selectedTarget.roleClass]?.label ?? ''}
+                  </div>
+                </div>
+                <span className="shrink-0 text-[8.5px] font-bold text-[#9be0ff]">
+                  {targetIndex}/{aliveEnemies.length}
+                </span>
+              </div>
+
+              <div className="px-1.5 py-1 space-y-1">
+                {(
+                  [
+                    ['气血', selectedTarget.hp, selectedTarget.maxHp, 'linear-gradient(90deg,#8f0b0b,#ff4b3e)', '#2a0808', '#ff9b9b'],
+                    ['精力', selectedTarget.mp, selectedTarget.maxMp, 'linear-gradient(90deg,#0b3e8f,#3fa9ff)', '#081229', '#8fc4ff'],
+                  ] as const
+                ).map(([label, cur, max, fill, track, labelColor]) => (
+                  <div key={label}>
+                    <div className="flex items-center justify-between text-[9px] leading-none mb-0.5">
+                      <span style={{ color: labelColor }}>{label}</span>
+                      <span className="tabular-nums text-white">
+                        {cur}/{max}
+                      </span>
+                    </div>
+                    <div
+                      className="h-[6px] border border-black/70 overflow-hidden"
+                      style={{ background: track }}
+                    >
+                      <div
+                        className="h-full"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, (cur / Math.max(1, max)) * 100))}%`,
+                          background: fill,
+                        }}
+                      />
+                    </div>
+                  </div>
+                ))}
+
+                <div className="flex items-center gap-3 pt-0.5 text-[9.5px] leading-none">
+                  <span className="text-[#d9c3e4]">
+                    攻击 <b className="text-[#ffab63]">{selectedTarget.atk}</b>
+                  </span>
+                  <span className="text-[#d9c3e4]">
+                    速度 <b className="text-[#7fd8ff]">{selectedTarget.spd}</b>
+                  </span>
+                </div>
+
+                {(selectedTarget.defending || selectedTarget.statuses.length > 0) && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {selectedTarget.defending && (
+                      <span className="px-1 py-[1px] text-[9px] text-white bg-[#5f5a20] border border-[#b7a94f]">
+                        防御
+                      </span>
+                    )}
+                    {selectedTarget.statuses.map((st, idx) => (
+                      <span
+                        key={`${st.kind}_${idx}`}
+                        className="px-1 py-[1px] text-[9px] text-white border border-white/25"
+                        style={{ background: STATUS_BADGE[st.kind]?.bg ?? '#555' }}
+                      >
+                        {STATUS_BADGE[st.kind]?.label ?? '态'}
+                        {st.turns}回合
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Classic 6 Staggered Golden Diamond Command Buttons (3x2) */}
           {battle.status === 'ongoing' && (
@@ -1876,9 +1967,16 @@ export function BattleStage({
                       onClick={() => setPendingItemId(it.itemId)}
                       className="p-2 bg-[#44154f] hover:bg-[#5f1d6e] border border-[#c5963d] text-left"
                     >
-                      <div className="flex justify-between text-xs font-bold text-[#ffea84]">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-[#ffea84]">
+                        {ITEMS[it.itemId]?.icon && (
+                          <AssetImg
+                            path={ITEMS[it.itemId]!.icon!}
+                            alt=""
+                            className="w-6 h-6 shrink-0 pixelated"
+                          />
+                        )}
                         <span>{it.name}</span>
-                        <span>×{it.quantity}</span>
+                        <span className="ml-auto">×{it.quantity}</span>
                       </div>
                       <div className="text-[11px] text-[#f0dff5] truncate mt-0.5">{it.desc}</div>
                     </button>
@@ -1943,18 +2041,32 @@ export function BattleStage({
 
         {/* Bottom Countdown Bar + General Toggle + Repeat Last Round + Full Auto */}
         <div className="h-[34px] px-1.5 bg-[#3d481e] border-t border-[#222910] flex items-center justify-between gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={toggleAutoGenerals}
-            className={`px-1.5 py-0.5 text-[10.5px] font-bold border shrink-0 ${
-              autoGenerals
-                ? 'bg-[#2a3319] border-[#869b5a] text-[#d4e8a8]'
-                : 'bg-[#6e247c] border-[#f2c95b] text-[#ffe985]'
-            }`}
-            title="切换副将手动选技能 / 自动 AI 出手"
-          >
-            {autoGenerals ? '副将:自动' : '副将:手动'}
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowEnemyPanel((v) => !v)}
+              className={`px-1.5 py-0.5 text-[10.5px] font-bold border shrink-0 ${
+                showEnemyPanel
+                  ? 'bg-[#b8730b] border-[#ffe27a] text-[#fff8cc]'
+                  : 'bg-[#2a3319] border-[#869b5a] text-[#d4e8a8]'
+              }`}
+              title="查看当前敌方目标属性（再次点击关闭）"
+            >
+              敌情
+            </button>
+            <button
+              type="button"
+              onClick={toggleAutoGenerals}
+              className={`px-1.5 py-0.5 text-[10.5px] font-bold border shrink-0 ${
+                autoGenerals
+                  ? 'bg-[#2a3319] border-[#869b5a] text-[#d4e8a8]'
+                  : 'bg-[#6e247c] border-[#f2c95b] text-[#ffe985]'
+              }`}
+              title="切换副将手动选技能 / 自动 AI 出手"
+            >
+              {autoGenerals ? '副将:自动' : '副将:手动'}
+            </button>
+          </div>
           <div className="px-2 py-0.5 bg-[#191e1f] border border-[#92a3a5] text-[11.5px] font-bold text-white hx-stroke truncate">
             {activeUnit
               ? `${isCommandingHero ? '主' : '将'}·${activeUnit.name}${

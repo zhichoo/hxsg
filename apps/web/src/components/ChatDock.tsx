@@ -63,7 +63,6 @@ export function ChatDock({
   }, [whisperTarget]);
 
   const filtered = messages.filter((m) => {
-    if (channel === 'qu') return true;
     if (channel === 'si') return m.channel === 'si';
     return m.channel === channel || m.isSystem;
   });

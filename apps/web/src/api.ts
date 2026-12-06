@@ -8,6 +8,10 @@ import type {
   FriendView,
   Gender,
   GeneralView,
+  GuildRank,
+  GuildSummaryView,
+  GuildView,
+  GuildWarStateView,
   MailView,
   MarketListingKind,
   MarketListingView,
@@ -358,10 +362,10 @@ export const api = {
     callEndpoint<{ rankings: RankEntry[] }>('rankings', '/api/rankings', {
       query: { realmId, sort },
     }),
-  startBattle: (realmId: string, enemyGroupId: string) =>
+  startBattle: (realmId: string, enemyGroupId: string, randomize = false) =>
     callEndpoint<{ battle: BattleState }>('battleStart', '/api/battle/start', {
       method: 'POST',
-      body: { realmId, enemyGroupId },
+      body: { realmId, enemyGroupId, randomize },
     }),
   battleAction: (payload: {
     realmId: string;
@@ -644,4 +648,107 @@ export const api = {
         body: { realmId },
       },
     ),
+  getMyGuild: (realmId: string) =>
+    callEndpoint<{ guild: GuildView | null }>('guildMy', '/api/guild/my', {
+      query: { realmId },
+    }),
+  getGuilds: (realmId: string) =>
+    callEndpoint<{ guilds: GuildSummaryView[] }>('guildList', '/api/guild/list', {
+      query: { realmId },
+    }),
+  createGuild: (realmId: string, name: string) =>
+    callEndpoint<GuildActionResponse>('guildCreate', '/api/guild/create', {
+      method: 'POST',
+      body: { realmId, name },
+    }),
+  applyGuild: (realmId: string, guildId: number, message?: string) =>
+    callEndpoint<GuildActionResponse>('guildApply', '/api/guild/apply', {
+      method: 'POST',
+      body: { realmId, guildId, message },
+    }),
+  cancelGuildApplication: (realmId: string, guildId: number) =>
+    callEndpoint<GuildActionResponse>('guildCancel', '/api/guild/cancel', {
+      method: 'POST',
+      body: { realmId, guildId },
+    }),
+  approveGuildMember: (realmId: string, characterId: number) =>
+    callEndpoint<GuildActionResponse>('guildApprove', '/api/guild/approve', {
+      method: 'POST',
+      body: { realmId, characterId },
+    }),
+  rejectGuildMember: (realmId: string, characterId: number) =>
+    callEndpoint<GuildActionResponse>('guildReject', '/api/guild/reject', {
+      method: 'POST',
+      body: { realmId, characterId },
+    }),
+  kickGuildMember: (realmId: string, characterId: number) =>
+    callEndpoint<GuildActionResponse>('guildKick', '/api/guild/kick', {
+      method: 'POST',
+      body: { realmId, characterId },
+    }),
+  setGuildMemberRank: (realmId: string, characterId: number, rank: GuildRank) =>
+    callEndpoint<GuildActionResponse>('guildSetRank', '/api/guild/set-rank', {
+      method: 'POST',
+      body: { realmId, characterId, rank },
+    }),
+  transferGuildLeader: (realmId: string, characterId: number) =>
+    callEndpoint<GuildActionResponse>('guildTransfer', '/api/guild/transfer', {
+      method: 'POST',
+      body: { realmId, characterId },
+    }),
+  donateToGuild: (realmId: string, amount: number) =>
+    callEndpoint<GuildActionResponse>('guildDonate', '/api/guild/donate', {
+      method: 'POST',
+      body: { realmId, amount },
+    }),
+  setGuildNotice: (realmId: string, notice: string) =>
+    callEndpoint<GuildActionResponse>('guildNotice', '/api/guild/notice', {
+      method: 'POST',
+      body: { realmId, notice },
+    }),
+  leaveGuild: (realmId: string) =>
+    callEndpoint<GuildActionResponse>('guildLeave', '/api/guild/leave', {
+      method: 'POST',
+      body: { realmId },
+    }),
+  disbandGuild: (realmId: string) =>
+    callEndpoint<GuildActionResponse>('guildDisband', '/api/guild/disband', {
+      method: 'POST',
+      body: { realmId },
+    }),
+  depositGuildItem: (realmId: string, itemId: string, quantity: number) =>
+    callEndpoint<GuildActionResponse>('guildDepositItem', '/api/guild/warehouse/deposit', {
+      method: 'POST',
+      body: { realmId, itemId, quantity },
+    }),
+  withdrawGuildItem: (realmId: string, itemId: string, quantity: number) =>
+    callEndpoint<GuildActionResponse>('guildWithdrawItem', '/api/guild/warehouse/withdraw', {
+      method: 'POST',
+      body: { realmId, itemId, quantity },
+    }),
+  redeemGuildItem: (realmId: string, itemId: string, quantity: number) =>
+    callEndpoint<GuildActionResponse>('guildRedeemItem', '/api/guild/warehouse/redeem', {
+      method: 'POST',
+      body: { realmId, itemId, quantity },
+    }),
+  claimGuildTask: (realmId: string, taskId: string) =>
+    callEndpoint<GuildActionResponse>('guildTaskClaim', '/api/guild/tasks/claim', {
+      method: 'POST',
+      body: { realmId, taskId },
+    }),
+  getGuildWar: (realmId: string) =>
+    callEndpoint<{ state: GuildWarStateView }>('guildWar', '/api/guild/war', {
+      query: { realmId },
+    }),
+  challengeGuildWar: (realmId: string, strongholdId: string) =>
+    callEndpoint<{ battle: BattleState }>('guildWarChallenge', '/api/guild/war/challenge', {
+      method: 'POST',
+      body: { realmId, strongholdId },
+    }),
 };
+
+export interface GuildActionResponse {
+  message: string;
+  character?: CharacterView;
+  guild: GuildView | null;
+}

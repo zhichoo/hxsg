@@ -1,5 +1,7 @@
 import {
   calcEquipmentSetBonuses,
+  calcGeneralDefense,
+  calcGeneralResistances,
   calcRoleStats,
   CRAFT_RECIPES,
   ENEMY_GROUPS,
@@ -44,6 +46,7 @@ import {
   type FriendView,
   type Gender,
   type GeneralView,
+  type GuildRank,
   type InventoryItemView,
   type MailView,
   type MainQuestView,
@@ -364,6 +367,8 @@ function hydrateCharacter(row: CharacterRow): CharacterView {
     );
     const effMaxHp = Math.round(computed.maxHp * statMult);
     const effAtk = Math.round(computed.atk * statMult);
+    const resist = calcGeneralResistances(g.rebirth ?? 0, intInfo.resistBonus);
+    const def = calcGeneralDefense(g.role_class, g.level, g.growth, g.rebirth ?? 0, intInfo.statPct);
     return {
       id: g.id,
       templateId: g.template_id,
@@ -380,6 +385,7 @@ function hydrateCharacter(row: CharacterRow): CharacterView {
       maxMp: computed.maxMp,
       atk: effAtk,
       spd: computed.spd,
+      def,
       baseHp,
       baseMp,
       baseAtk,
@@ -395,10 +401,22 @@ function hydrateCharacter(row: CharacterRow): CharacterView {
       intimacyTitle: intInfo.title,
       intimacyStatPct: intInfo.statPct,
       intimacyResistBonus: intInfo.resistBonus,
+      resist,
       loyalty,
       slot: g.slot,
     };
   });
+
+  const guildRow = db
+    .prepare(
+      `SELECT g.id AS guild_id, g.name AS guild_name, gm.rank AS guild_rank
+       FROM guild_members gm
+       JOIN guilds g ON g.id = gm.guild_id
+       WHERE gm.character_id = ?`,
+    )
+    .get(row.id) as
+    | { guild_id: number; guild_name: string; guild_rank: GuildRank }
+    | undefined;
 
   const invRows = db
     .prepare('SELECT item_id, quantity FROM inventory WHERE character_id = ? AND quantity > 0')
@@ -447,6 +465,39 @@ function hydrateCharacter(row: CharacterRow): CharacterView {
     };
   });
 
+  const resistBreakdown = {
+    phys: {
+      allocated: row.res_phys ?? 0,
+      equipment: bonus.resPhys,
+      final: Math.min(resCap, (row.res_phys ?? 0) + bonus.resPhys),
+      cap: resCap,
+    },
+    chaos: {
+      allocated: row.res_chaos ?? 0,
+      equipment: bonus.resChaos,
+      final: Math.min(resCap, (row.res_chaos ?? 0) + bonus.resChaos),
+      cap: resCap,
+    },
+    seal: {
+      allocated: row.res_seal ?? 0,
+      equipment: bonus.resSeal,
+      final: Math.min(resCap, (row.res_seal ?? 0) + bonus.resSeal),
+      cap: resCap,
+    },
+    trap: {
+      allocated: row.res_trap ?? 0,
+      equipment: bonus.resTrap,
+      final: Math.min(resCap, (row.res_trap ?? 0) + bonus.resTrap),
+      cap: resCap,
+    },
+    magic: {
+      allocated: row.res_magic ?? 0,
+      equipment: bonus.resMagic,
+      final: Math.min(resCap, (row.res_magic ?? 0) + bonus.resMagic),
+      cap: resCap,
+    },
+  };
+
   return {
     id: row.id,
     accountId: row.account_id,
@@ -486,6 +537,7 @@ function hydrateCharacter(row: CharacterRow): CharacterView {
       trap: Math.min(resCap, (row.res_trap ?? 0) + bonus.resTrap),
       magic: Math.min(resCap, (row.res_magic ?? 0) + bonus.resMagic),
     },
+    resistBreakdown,
     equipBonus: bonus,
     equipment,
     setBonuses,
@@ -513,6 +565,9 @@ function hydrateCharacter(row: CharacterRow): CharacterView {
         .prepare('SELECT COUNT(*) AS cnt FROM friends WHERE character_id = ?')
         .get(row.id) as { cnt: number }
     ).cnt,
+    guildId: guildRow?.guild_id ?? null,
+    guildName: guildRow?.guild_name ?? null,
+    guildRank: guildRow?.guild_rank ?? null,
   };
 }
 
@@ -1091,7 +1146,7 @@ export function claimMainQuest(
   }
   if (def.rewards.generalTemplateId && GENERAL_TEMPLATES[def.rewards.generalTemplateId]) {
     const latest = getCharacterById(characterId)!;
-    if (latest.generals.length < 12) {
+    if (latest.generals.length < 16) {
       const g = grantGeneralToCharacter(characterId, def.rewards.generalTemplateId, Math.max(1, latest.level));
       rewardParts.push(`副将【${g.name}】`);
     } else {
@@ -1894,7 +1949,10 @@ export function digTreasureMap(characterId: number): {
 export function buyShopItem(characterId: number, itemId: string, quantity: number): CharacterView {
   const tpl = ITEMS[itemId];
   if (!tpl) throw new Error('商品不存在');
-  const qty = Math.max(1, Math.min(99, Math.floor(quantity)));
+  if (tpl.shopAvailable === false) throw new Error('该商品已下架');
+  const rawQty = Math.floor(Number(quantity));
+  if (!Number.isFinite(rawQty) || rawQty < 1) throw new Error('购买数量无效');
+  const qty = Math.min(99, rawQty);
   const ch = getCharacterById(characterId);
   if (!ch) throw new Error('角色不存在');
 
@@ -1922,6 +1980,10 @@ export function buyShopItem(characterId: number, itemId: string, quantity: numbe
 export function useInventoryItem(characterId: number, itemId: string): CharacterView {
   const tpl = ITEMS[itemId];
   if (!tpl || tpl.type !== 'consumable') throw new Error('该物品无法直接使用');
+  // 还魂丹等仅限战斗内复活倒地将领的丹药，背包直接使用无效，避免被白白消耗
+  if (tpl.reviveHpPct && !tpl.hpRestore && !tpl.mpRestore) {
+    throw new Error('该丹药只能在战斗中使用');
+  }
   const ch = getCharacterById(characterId);
   if (!ch) throw new Error('角色不存在');
   const owned = ch.inventory.find((i) => i.itemId === itemId);
@@ -2015,6 +2077,7 @@ export function grantGeneralToCharacter(
     maxMp: stats.maxMp,
     atk: stats.atk,
     spd: stats.spd,
+    def: calcGeneralDefense(tpl.roleClass, lv, growth, 0, 0),
     baseHp,
     baseMp,
     baseAtk,
@@ -2030,6 +2093,7 @@ export function grantGeneralToCharacter(
     intimacyTitle: '初识',
     intimacyStatPct: 0,
     intimacyResistBonus: 0,
+    resist: calcGeneralResistances(0, 0),
     loyalty: 100,
     slot: freeSlot,
   };
@@ -2163,7 +2227,7 @@ export function trainSkillWithSilver(
   if (!skillDef) throw new Error('本职业无法修炼该技能');
   const current = ch.skills.find((s) => s.skillId === skillId);
   const curProf = current?.proficiency ?? 0;
-  if (curProf >= 2000) throw new Error(`【${skillDef.name}】已达 5 阶圆满！`);
+  if (curProf >= 2000) throw new Error(`【${skillDef.name}】银两修炼已达上限（2000 熟练度），请通过战斗或秘籍继续提升`);
 
   const tier = current?.tier ?? 1;
   const silverCost = 300 + tier * 280;
@@ -3497,7 +3561,9 @@ export function createMarketListing(
 
     if (opts.kind === 'item') {
       const itemId = String(opts.refId);
-      const qty = Math.max(1, Math.min(99, Math.floor(opts.quantity ?? 1)));
+      const rawQty = Math.floor(Number(opts.quantity ?? 1));
+      if (!Number.isFinite(rawQty) || rawQty < 1) throw new Error('寄售数量无效');
+      const qty = Math.min(99, rawQty);
       const tpl = ITEMS[itemId];
       if (!tpl) throw new Error('道具不存在');
       const owned = ch.inventory.find((i) => i.itemId === itemId);
@@ -3548,6 +3614,8 @@ export function createMarketListing(
         res_trap: row.res_trap,
         res_magic: row.res_magic,
         sell_silver: row.sell_silver,
+        set_id: row.set_id ?? null,
+        roll_pct: row.roll_pct ?? 100,
       };
     } else if (opts.kind === 'general') {
       const genId = Number(opts.refId);
@@ -3642,8 +3710,8 @@ function deliverMarketPayload(recipientId: number, kind: MarketListingKind, payl
         character_id, template_id, name, slot, quality, icon, level_req,
         hp_bonus, mp_bonus, atk_bonus, def_bonus, spd_bonus,
         res_phys, res_chaos, res_seal, res_trap, res_magic,
-        sell_silver, equipped, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+        sell_silver, set_id, roll_pct, equipped, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
     ).run(
       recipientId,
       String(data.template_id),
@@ -3663,6 +3731,8 @@ function deliverMarketPayload(recipientId: number, kind: MarketListingKind, payl
       Number(data.res_trap),
       Number(data.res_magic),
       Number(data.sell_silver),
+      data.set_id == null ? null : String(data.set_id),
+      Number(data.roll_pct ?? 100),
       now,
     );
     return;
